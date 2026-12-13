@@ -133,6 +133,9 @@ export function App() {
               <img src="/nooki.png" alt="GitNook" className="brand-avatar" />
             </span>
             <span>GitNook</span>
+            {meta?.version && (
+              <span className="version-badge">v{meta.version}</span>
+            )}
             <span className="brand-tag" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
               <Sparkles size={12} style={{ color: "var(--accent-rose)" }} />
               Not GitHub, just enough.
@@ -236,7 +239,11 @@ export function App() {
           </form>
         </div>
       ) : route.view === "settings" && meta.user ? (
-        <AccountSettings user={meta.user} onBack={() => setRoute({ view: "home" })} />
+        <AccountSettings
+          user={meta.user}
+          version={meta.version}
+          onBack={() => setRoute({ view: "home" })}
+        />
       ) : route.view === "repo" ? (
         <RepoView
           owner={route.owner}

@@ -8,6 +8,7 @@ export interface UserInfo {
 export interface AuthMeResponse {
   needs_setup: boolean;
   user: UserInfo | null;
+  version?: string;
   public_url: string;
   ssh_host: string;
   ssh_port: number;

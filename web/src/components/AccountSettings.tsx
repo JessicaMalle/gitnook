@@ -5,10 +5,11 @@ import type { AccessTokenInfo, SshKeyInfo, UserInfo } from "../types";
 
 interface AccountSettingsProps {
   user: UserInfo;
+  version?: string;
   onBack: () => void;
 }
 
-export function AccountSettings({ user, onBack }: AccountSettingsProps) {
+export function AccountSettings({ user, version, onBack }: AccountSettingsProps) {
   const [tokens, setTokens] = useState<AccessTokenInfo[]>([]);
   const [tokenName, setTokenName] = useState("");
   const [createdToken, setCreatedToken] = useState<string | null>(null);
@@ -92,6 +93,7 @@ export function AccountSettings({ user, onBack }: AccountSettingsProps) {
           Retour aux dépôts
         </button>
         <h2 style={{ margin: 0, fontSize: 18 }}>Réglages du compte ({user.username})</h2>
+        {version && <span className="version-badge">v{version}</span>}
       </div>
 
       {err && <div className="alert-err">{err}</div>}
@@ -100,7 +102,7 @@ export function AccountSettings({ user, onBack }: AccountSettingsProps) {
       <section className="card card-pad" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <h3 style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
           <Shield size={17} style={{ color: "var(--accent)" }} />
-          Tokens d'accès HTTP (pour git push / GitPilot)
+          Tokens d'accès HTTP (pour git push / GitNook Desktop)
         </h3>
         {createdToken && (
           <div className="alert-ok" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>

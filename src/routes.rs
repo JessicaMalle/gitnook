@@ -96,7 +96,11 @@ fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 pub async fn health() -> impl IntoResponse {
-    Json(json!({ "ok": true, "service": "gitnook" }))
+    Json(json!({
+        "ok": true,
+        "service": "gitnook",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 pub async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -105,6 +109,7 @@ pub async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Respo
     Json(json!({
         "needs_setup": count == 0,
         "user": user,
+        "version": env!("CARGO_PKG_VERSION"),
         "public_url": state.config.public_url,
         "ssh_host": state.config.ssh_host,
         "ssh_port": state.config.ssh_port,
