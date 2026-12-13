@@ -6,6 +6,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Pause,
   Pin,
   Plus,
   Search,
@@ -16,6 +17,7 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { AccountSettings } from "./components/AccountSettings";
+import { AmbientBackdrop } from "./components/AmbientBackdrop";
 import { NewRepoModal } from "./components/NewRepoModal";
 import { RepoView } from "./components/RepoView";
 import type { AuthMeResponse, RepoSummary } from "./types";
@@ -32,6 +34,27 @@ export function App() {
   const [search, setSearch] = useState("");
   const [newRepoOpen, setNewRepoOpen] = useState(false);
   const [theme, setTheme] = useState<"system" | "light" | "dark">("system");
+  const [ambientPaused, setAmbientPaused] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("gitnook-ambient-paused");
+      if (saved === "true" || saved === "false") return saved === "true";
+    } catch {
+      // Ignore storage failures
+    }
+    return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+  });
+
+  const toggleAmbientPaused = () => {
+    setAmbientPaused((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("gitnook-ambient-paused", String(next));
+      } catch {
+        // Ignore storage failures
+      }
+      return next;
+    });
+  };
 
   const [authUser, setAuthUser] = useState("");
   const [authPass, setAuthPass] = useState("");
@@ -97,7 +120,9 @@ export function App() {
 
   return (
     <>
-      <header className="topbar">
+      <AmbientBackdrop paused={ambientPaused} />
+      <div className="app-shell">
+        <header className="topbar">
         <div className="topbar-inner">
           <button
             type="button"
@@ -115,6 +140,15 @@ export function App() {
           </button>
 
           <div className="topbar-actions">
+            <button
+              type="button"
+              className="icon-btn"
+              title={ambientPaused ? "Activer le fond animé" : "Mettre en pause le fond animé"}
+              aria-label={ambientPaused ? "Activer le fond animé" : "Mettre en pause le fond animé"}
+              onClick={toggleAmbientPaused}
+            >
+              {ambientPaused ? <Sparkles size={16} /> : <Pause size={16} />}
+            </button>
             <button
               type="button"
               className="icon-btn"
@@ -301,6 +335,7 @@ export function App() {
           setRoute({ view: "repo", owner: created.owner, name: created.name });
         }}
       />
+      </div>
     </>
   );
 }

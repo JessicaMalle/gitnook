@@ -3,6 +3,7 @@
 
   --bg-canvas: light-dark(#faf7fc, #110d18);
   --bg-surface: light-dark(#ffffff, #1a1425);
+  --bg-surface-card: light-dark(rgba(255, 255, 255, 0.78), rgba(26, 20, 37, 0.74));
   --bg-surface-glass: light-dark(rgba(255, 255, 255, 0.82), rgba(26, 20, 37, 0.80));
   --bg-subtle: light-dark(#f3edf9, #241b33);
   --bg-hover: light-dark(#ebe1f6, #2f2342);
@@ -45,7 +46,7 @@
 
 * { box-sizing: border-box; }
 
-html, body, #root {
+html, body {
   margin: 0;
   padding: 0;
   min-height: 100vh;
@@ -56,6 +57,18 @@ html, body, #root {
   background-attachment: fixed;
   color: var(--text-primary);
   -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  background: transparent;
+  position: relative;
+  min-height: 100vh;
+}
+
+.app-shell {
+  position: relative;
+  z-index: 1;
+  min-height: 100vh;
 }
 
 button, input, textarea, select {
@@ -148,7 +161,9 @@ a:hover { text-decoration: underline; }
 }
 
 .card {
-  background: var(--bg-surface);
+  background: var(--bg-surface-card);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border);
   border-radius: 11px;
   overflow: hidden;
@@ -260,7 +275,10 @@ a:hover { text-decoration: underline; }
 }
 
 .repo-card {
-  background: var(--bg-surface);
+  --spring-lift: linear(0, 0.016 1%, 0.08 2.5%, 0.45 7%, 1.08 16%, 1.15 21%, 1.11 26%, 0.99 35%, 0.97 42%, 1.01 55%, 1);
+  background: var(--bg-surface-card);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 14px 16px;
@@ -268,13 +286,31 @@ a:hover { text-decoration: underline; }
   flex-direction: column;
   gap: 8px;
   text-align: left;
-  transition: border-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.22s ease,
+    transform 0.28s ease-out;
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  .repo-card {
+    transition:
+      border-color 0.18s ease,
+      box-shadow 0.22s ease,
+      transform 0.55s var(--spring-lift);
+  }
 }
 
 .repo-card:hover {
   border-color: var(--accent);
-  transform: translateY(-1px);
-  box-shadow: 0 8px 24px -10px var(--accent-glow);
+  transform: translateY(-2px);
+  box-shadow: 0 10px 28px -10px var(--accent-glow);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .repo-card:hover {
+    transform: none;
+  }
 }
 
 .repo-card-head {
@@ -469,7 +505,9 @@ dialog::backdrop {
 
 .auth-card {
   width: min(410px, 100%);
-  background: var(--bg-surface);
+  background: var(--bg-surface-card);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 24px;
@@ -504,4 +542,142 @@ dialog::backdrop {
   padding: 10px 12px;
   border-radius: 8px;
   font-size: 12.5px;
+}
+
+/* ── Ambient Nooki Backdrop & Gentle Motion ───────────────────── */
+.ambient-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  user-select: none;
+}
+
+.ambient-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.ambient-orb {
+  position: absolute;
+  border-radius: 999px;
+  pointer-events: none;
+  will-change: transform;
+  opacity: 0.72;
+}
+
+.ambient-orb.orb-1 {
+  width: min(62vw, 680px);
+  height: min(62vw, 680px);
+  top: -18%;
+  left: -12%;
+  background: radial-gradient(circle, light-dark(rgba(168, 85, 247, 0.16), rgba(147, 51, 234, 0.22)) 0%, transparent 68%);
+}
+
+.ambient-orb.orb-2 {
+  width: min(56vw, 620px);
+  height: min(56vw, 620px);
+  top: 12%;
+  right: -14%;
+  background: radial-gradient(circle, light-dark(rgba(236, 72, 153, 0.13), rgba(219, 39, 119, 0.18)) 0%, transparent 68%);
+}
+
+.ambient-orb.orb-3 {
+  width: min(58vw, 640px);
+  height: min(58vw, 640px);
+  bottom: -22%;
+  left: 24%;
+  background: radial-gradient(circle, light-dark(rgba(192, 132, 252, 0.14), rgba(168, 85, 247, 0.19)) 0%, transparent 68%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ambient-orb.orb-1 {
+    animation: aurora-float-a 24s ease-in-out infinite alternate;
+  }
+  .ambient-orb.orb-2 {
+    animation: aurora-float-b 30s ease-in-out infinite alternate;
+  }
+  .ambient-orb.orb-3 {
+    animation: aurora-float-c 36s ease-in-out infinite alternate;
+  }
+}
+
+.ambient-backdrop.is-paused .ambient-orb {
+  animation-play-state: paused;
+}
+
+@keyframes aurora-float-a {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(4vw, 3vh, 0) scale(1.06); }
+  100% { transform: translate3d(8vw, -2vh, 0) scale(0.96); }
+}
+
+@keyframes aurora-float-b {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(-5vw, 4vh, 0) scale(0.95); }
+  100% { transform: translate3d(-2vw, -4vh, 0) scale(1.07); }
+}
+
+@keyframes aurora-float-c {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(-4vw, -3vh, 0) scale(1.05); }
+  100% { transform: translate3d(5vw, 2vh, 0) scale(0.97); }
+}
+
+.ambient-spotlight {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 540px;
+  height: 540px;
+  border-radius: 999px;
+  background: radial-gradient(
+    circle,
+    light-dark(rgba(168, 85, 247, 0.14), rgba(217, 70, 239, 0.16)) 0%,
+    light-dark(rgba(236, 72, 153, 0.06), rgba(147, 51, 234, 0.08)) 42%,
+    transparent 70%
+  );
+  opacity: 0;
+  will-change: transform, opacity;
+  transition: opacity 0.45s ease;
+}
+
+.ambient-nooki-stage {
+  position: absolute;
+  right: clamp(12px, 3vw, 44px);
+  bottom: clamp(8px, 2.4vh, 32px);
+  width: clamp(280px, 33vw, 450px);
+  aspect-ratio: 1 / 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform;
+}
+
+.ambient-nooki-aura {
+  position: absolute;
+  inset: 8%;
+  border-radius: 999px;
+  background: radial-gradient(
+    circle,
+    light-dark(rgba(192, 132, 252, 0.34), rgba(192, 132, 252, 0.30)) 0%,
+    light-dark(rgba(244, 114, 182, 0.18), rgba(244, 114, 182, 0.18)) 48%,
+    transparent 72%
+  );
+  filter: blur(18px);
+  will-change: transform, opacity;
+}
+
+.ambient-nooki-img {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  opacity: light-dark(0.16, 0.22);
+  filter: drop-shadow(0 18px 40px light-dark(rgba(139, 92, 246, 0.20), rgba(192, 132, 252, 0.28)));
+  will-change: opacity;
 }
