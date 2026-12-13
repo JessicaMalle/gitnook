@@ -6,9 +6,13 @@ Forge Git auto-hébergée en un seul binaire Rust + SQLite + interface web embar
 
 ## Aperçu
 
-| Mode sombre (Tableau de bord) | Mode clair (Dépôt & README) |
-| :---: | :---: |
-| ![GitNook Dashboard Dark](docs/screenshots/dashboard-dark.png) | ![GitNook Repo Light](docs/screenshots/repo-light.png) |
+**Mode sombre (Tableau de bord)**
+
+![GitNook Dashboard Dark](https://raw.githubusercontent.com/JessicaMalle/gitnook/main/docs/screenshots/dashboard-dark.png)
+
+**Mode clair (Dépôt & README)**
+
+![GitNook Repo Light](https://raw.githubusercontent.com/JessicaMalle/gitnook/main/docs/screenshots/repo-light.png)
 
 ## Client Desktop compagnon
 
