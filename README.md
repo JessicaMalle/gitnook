@@ -1,6 +1,8 @@
-# GitNook
-
-> *Not GitHub, just enough.*
+<div align="center">
+  <img src="https://raw.githubusercontent.com/JessicaMalle/gitnook/main/docs/nooki.png" alt="Nooki — GitNook mascot" width="132" />
+  <h1>GitNook</h1>
+  <p><em>Not GitHub, just enough.</em></p>
+</div>
 
 A cozy, self-hosted Git forge in a single Rust binary + SQLite + embedded web UI + built-in SSH server.
 
