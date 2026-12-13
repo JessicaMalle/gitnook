@@ -4,6 +4,10 @@
 
 Forge Git auto-hébergée en un seul binaire Rust + SQLite + interface web embarquée + serveur SSH intégré.
 
+## Client Desktop compagnon
+
+- **[GitNook Desktop](https://github.com/JessicaMalle/gitnook-desktop)** : client Git visuel pour macOS (Dock + barre de menus) avec commits IA par modèle léger, synchronisation multi-remotes et liaison en 1 clic à ton serveur GitNook.
+
 ## Installation assistée sur VPS Linux (recommandé)
 
 ```bash
@@ -34,5 +38,5 @@ Ouvre ensuite `http://127.0.0.1:3000` : au premier démarrage, crée ton compte 
 
 ## Push en HTTP ou SSH
 
-- **HTTP** : génère un Personal Access Token dans **Réglages → Tokens d'accès HTTP**, puis utilise-le comme mot de passe avec `git push` (ou dans **GitPilot**).
+- **HTTP** : génère un Personal Access Token dans **Réglages → Tokens d'accès HTTP**, puis utilise-le comme mot de passe avec `git push` (ou dans **[GitNook Desktop](https://github.com/JessicaMalle/gitnook-desktop)**).
 - **SSH** : ajoute ta clé publique dans **Réglages → Clés SSH**, puis utilise `ssh://git@ton-serveur:2222/user/mon-repo.git`.
