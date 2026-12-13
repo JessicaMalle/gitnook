@@ -130,7 +130,7 @@ export function App() {
             onClick={() => setRoute({ view: "home" })}
           >
             <span className="brand-badge">
-              <img src="/nooki.png" alt="GitNook" className="brand-avatar" />
+              <img src="/nooki-icon.png" alt="GitNook" className="brand-avatar" />
             </span>
             <span>GitNook</span>
             {meta?.version && (
