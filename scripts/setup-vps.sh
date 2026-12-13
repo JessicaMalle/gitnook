@@ -170,6 +170,9 @@ services:
     image: caddy:2-alpine
     container_name: gitnook-caddy
     restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     depends_on:
       - gitnook
     ports:
