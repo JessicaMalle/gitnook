@@ -3,3 +3,7 @@
 /web/node_modules
 /web/dist
 .DS_Store
+.env
+Caddyfile
+docker-compose.override.yml
+nginx-gitnook.conf

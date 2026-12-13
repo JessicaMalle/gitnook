@@ -4,7 +4,23 @@
 
 Forge Git auto-hébergée en un seul binaire Rust + SQLite + interface web embarquée + serveur SSH intégré.
 
-## Lancement local (macOS / Linux)
+## Installation assistée sur VPS Linux (recommandé)
+
+```bash
+git clone https://github.com/JessicaMalle/gitnook.git
+cd gitnook
+./scripts/setup-vps.sh
+```
+
+Le script interactif configure tout automatiquement en ~2 minutes :
+- Vérifie/installe Docker si besoin
+- Configure ton domaine (`git.mon-domaine.fr`) et le port SSH (`2222` par défaut)
+- Met en place le **HTTPS automatique via Caddy** (ou génère une config prête pour un Nginx/Caddy/Traefik déjà existant)
+- Ouvre les ports `ufw` si tu le souhaites et démarre GitNook
+
+Toutes tes données (base `gitnook.db`, dépôts *bare* dans `repos/`, clé hôte SSH `ssh_host_ed25519` et certificats Caddy) vivent dans un seul dossier `./data`.
+
+## Lancement local (macOS / Linux sans Docker)
 
 ```bash
 # 1. Compiler le frontend (une fois, ou après modification de web/)
@@ -15,24 +31,6 @@ cargo run --release
 ```
 
 Ouvre ensuite `http://127.0.0.1:3000` : au premier démarrage, crée ton compte administrateur directement dans l'interface.
-
-## Déploiement sur VPS Linux (Docker)
-
-```bash
-docker compose up -d --build
-```
-
-Toutes tes données (base `gitnook.db`, dépôts *bare* dans `repos/`, clé hôte SSH `ssh_host_ed25519`) vivent dans un seul dossier `./data`.
-
-### Exemple avec Caddy (HTTPS automatique)
-
-```caddyfile
-git.mon-domaine.fr {
-    reverse_proxy 127.0.0.1:3000
-}
-```
-
-Pense à définir `GITNOOK_PUBLIC_URL=https://git.mon-domaine.fr` et `GITNOOK_SSH_HOST=git.mon-domaine.fr` dans `docker-compose.yml`.
 
 ## Push en HTTP ou SSH
 

@@ -4,17 +4,15 @@ services:
     container_name: gitnook
     restart: unless-stopped
     ports:
-      - "3000:3000"
-      - "2222:2222"
+      - "${GITNOOK_HTTP_BIND:-0.0.0.0:3000}:3000"
+      - "${GITNOOK_SSH_PORT:-2222}:2222"
     volumes:
       - ./data:/data
     environment:
       GITNOOK_HTTP_ADDR: 0.0.0.0:3000
-      GITNOOK_SSH_ADDR: 0.0.0.0:2222
+      GITNOOK_SSH_ADDR: "0.0.0.0:${GITNOOK_SSH_PORT:-2222}"
       GITNOOK_DATA_DIR: /data
-      # Optionnel pour afficher les bonnes URLs de clonage derrière un domaine :
-      # GITNOOK_PUBLIC_URL: https://git.mon-domaine.fr
-      # GITNOOK_SSH_HOST: git.mon-domaine.fr
-      # Optionnel au tout premier démarrage :
-      # GITNOOK_ADMIN_USER: jessica
-      # GITNOOK_ADMIN_PASS: change-moi-vite
+      GITNOOK_PUBLIC_URL: "${GITNOOK_PUBLIC_URL:-}"
+      GITNOOK_SSH_HOST: "${GITNOOK_SSH_HOST:-}"
+      GITNOOK_ADMIN_USER: "${GITNOOK_ADMIN_USER:-}"
+      GITNOOK_ADMIN_PASS: "${GITNOOK_ADMIN_PASS:-}"
