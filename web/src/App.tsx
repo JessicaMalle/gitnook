@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   FolderGit2,
-  GitBranch,
   Lock,
   LogIn,
   LogOut,
@@ -106,7 +105,7 @@ export function App() {
             onClick={() => setRoute({ view: "home" })}
           >
             <span className="brand-badge">
-              <GitBranch size={17} />
+              <img src="/nooki.png" alt="GitNook" className="brand-avatar" />
             </span>
             <span>GitNook</span>
             <span className="brand-tag" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -166,10 +165,8 @@ export function App() {
       ) : meta.needs_setup || (!meta.user && repos.length === 0) ? (
         <div className="auth-wrap">
           <form className="auth-card" onSubmit={(e) => void handleAuthSubmit(e)}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <span className="brand-badge">
-                <GitBranch size={17} />
-              </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <img src="/nooki.png" alt="Nooki" className="auth-avatar" />
               <div>
                 <h2 style={{ margin: 0, fontSize: 17 }}>
                   {meta.needs_setup ? "Créer le compte admin" : "Connexion à GitNook"}
