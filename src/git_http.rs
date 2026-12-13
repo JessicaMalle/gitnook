@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -148,18 +149,18 @@ pub async fn upload_pack(
     State(state): State<GitHttpState>,
     AxumPath((owner, repo_raw)): AxumPath<(String, String)>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Response {
-    run_stateless_rpc(&state, &headers, &owner, &repo_raw, "upload-pack", false, &body).await
+    run_stateless_rpc(&state, &headers, &owner, &repo_raw, "upload-pack", false, body).await
 }
 
 pub async fn receive_pack(
     State(state): State<GitHttpState>,
     AxumPath((owner, repo_raw)): AxumPath<(String, String)>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Response {
-    run_stateless_rpc(&state, &headers, &owner, &repo_raw, "receive-pack", true, &body).await
+    run_stateless_rpc(&state, &headers, &owner, &repo_raw, "receive-pack", true, body).await
 }
 
 async fn run_stateless_rpc(
@@ -169,7 +170,7 @@ async fn run_stateless_rpc(
     repo_raw: &str,
     subcmd: &str,
     write_needed: bool,
-    req_body: &[u8],
+    req_body: Body,
 ) -> Response {
     let (_repo, bare) = match authorize_git_access(state, headers, owner, repo_raw, write_needed) {
         Ok(v) => v,
@@ -189,7 +190,17 @@ async fn run_stateless_rpc(
     };
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(req_body).await;
+        let mut stream = req_body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    if stdin.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         let _ = stdin.shutdown().await;
     }
 

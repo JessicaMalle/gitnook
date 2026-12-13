@@ -6,6 +6,7 @@ mod routes;
 mod ssh;
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{delete, get, post},
     Router,
 };
@@ -85,6 +86,7 @@ async fn main() {
         .route("/{owner}/{repo_git}/info/refs", get(git_http::info_refs))
         .route("/{owner}/{repo_git}/git-upload-pack", post(git_http::upload_pack))
         .route("/{owner}/{repo_git}/git-receive-pack", post(git_http::receive_pack))
+        .layer(DefaultBodyLimit::disable())
         .with_state(git_state);
 
     let app = api_router
