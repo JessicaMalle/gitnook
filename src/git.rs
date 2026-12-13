@@ -1,0 +1,316 @@
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TreeEntry {
+    pub mode: String,
+    pub kind: String,
+    pub hash: String,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TreeResponse {
+    pub branch: String,
+    pub path: String,
+    pub entries: Vec<TreeEntry>,
+    pub readme_name: Option<String>,
+    pub readme_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BlobResponse {
+    pub branch: String,
+    pub path: String,
+    pub is_binary: bool,
+    pub size: usize,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommitSummary {
+    pub hash: String,
+    pub short_hash: String,
+    pub message: String,
+    pub author: String,
+    pub date_relative: String,
+    pub date_iso: String,
+}
+
+pub fn repo_bare_path(repos_dir: &Path, owner: &str, name: &str) -> PathBuf {
+    let clean = name.trim().trim_end_matches(".git");
+    repos_dir.join(owner).join(format!("{clean}.git"))
+}
+
+fn run_git_bytes(args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("Échec lancement git: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("git {:?} a échoué", args)
+        } else {
+            stderr
+        })
+    }
+}
+
+pub fn init_bare_repo(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Création dossier repo: {e}"))?;
+    }
+    let p_str = path.to_string_lossy().to_string();
+    run_git_bytes(&["init", "--bare", "--initial-branch=main", &p_str])?;
+    // Allow Smart HTTP pushes cleanly
+    run_git_bytes(&["-C", &p_str, "config", "http.receivepack", "true"])?;
+    Ok(())
+}
+
+pub fn clone_bare_repo(url: &str, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Création dossier repo: {e}"))?;
+    }
+    let d_str = dest.to_string_lossy().to_string();
+    run_git_bytes(&["clone", "--bare", url, &d_str])?;
+    run_git_bytes(&["-C", &d_str, "config", "http.receivepack", "true"])?;
+    Ok(())
+}
+
+pub fn list_branches(bare_path: &Path) -> Vec<String> {
+    let p_str = bare_path.to_string_lossy().to_string();
+    let Ok(bytes) = run_git_bytes(&[
+        "-C",
+        &p_str,
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "refs/heads",
+    ]) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+pub fn resolve_branch(bare_path: &Path, requested: Option<&str>, default_branch: &str) -> String {
+    let branches = list_branches(bare_path);
+    if let Some(req) = requested {
+        if !req.trim().is_empty() && branches.iter().any(|b| b == req) {
+            return req.to_string();
+        }
+    }
+    if branches.iter().any(|b| b == default_branch) {
+        return default_branch.to_string();
+    }
+    branches.into_iter().next().unwrap_or_else(|| default_branch.to_string())
+}
+
+pub fn last_commit_meta(bare_path: &Path, branch: &str) -> (Option<String>, Option<String>) {
+    let p_str = bare_path.to_string_lossy().to_string();
+    let Ok(bytes) = run_git_bytes(&["-C", &p_str, "log", "-n1", "--format=%s%x1f%ar", branch]) else {
+        return (None, None);
+    };
+    let line = String::from_utf8_lossy(&bytes);
+    let mut parts = line.trim().split('\x1f');
+    let msg = parts.next().map(|s| s.to_string()).filter(|s| !s.is_empty());
+    let date = parts.next().map(|s| s.to_string()).filter(|s| !s.is_empty());
+    (msg, date)
+}
+
+pub fn get_tree(bare_path: &Path, branch: &str, subpath: &str) -> Result<TreeResponse, String> {
+    let branches = list_branches(bare_path);
+    if branches.is_empty() {
+        return Ok(TreeResponse {
+            branch: branch.to_string(),
+            path: subpath.to_string(),
+            entries: Vec::new(),
+            readme_name: None,
+            readme_content: None,
+        });
+    }
+
+    let clean_sub = subpath.trim_matches('/');
+    let spec = if clean_sub.is_empty() {
+        branch.to_string()
+    } else {
+        format!("{branch}:{clean_sub}")
+    };
+
+    let p_str = bare_path.to_string_lossy().to_string();
+    let bytes = run_git_bytes(&["-C", &p_str, "ls-tree", &spec])?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let Some((meta, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let parts: Vec<&str> = meta.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let full_path = if clean_sub.is_empty() {
+            name.to_string()
+        } else {
+            format!("{clean_sub}/{name}")
+        };
+        entries.push(TreeEntry {
+            mode: parts[0].to_string(),
+            kind: parts[1].to_string(),
+            hash: parts[2].to_string(),
+            name: name.to_string(),
+            path: full_path,
+        });
+    }
+
+    // Directories first, then alphabetical
+    entries.sort_by(|a, b| match (a.kind.as_str(), b.kind.as_str()) {
+        ("tree", "blob") => std::cmp::Ordering::Less,
+        ("blob", "tree") => std::cmp::Ordering::Greater,
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+
+    let mut readme_name = None;
+    let mut readme_content = None;
+    for entry in &entries {
+        if entry.kind == "blob" && entry.name.eq_ignore_ascii_case("readme.md") {
+            if let Ok(blob) = get_blob(bare_path, branch, &entry.path) {
+                if !blob.is_binary {
+                    readme_name = Some(entry.name.clone());
+                    readme_content = Some(blob.content);
+                }
+            }
+            break;
+        }
+    }
+
+    Ok(TreeResponse {
+        branch: branch.to_string(),
+        path: clean_sub.to_string(),
+        entries,
+        readme_name,
+        readme_content,
+    })
+}
+
+pub fn get_blob(bare_path: &Path, branch: &str, file_path: &str) -> Result<BlobResponse, String> {
+    let clean = file_path.trim_matches('/');
+    let spec = format!("{branch}:{clean}");
+    let p_str = bare_path.to_string_lossy().to_string();
+    let bytes = run_git_bytes(&["-C", &p_str, "show", &spec])?;
+    let size = bytes.len();
+    match String::from_utf8(bytes) {
+        Ok(content) => Ok(BlobResponse {
+            branch: branch.to_string(),
+            path: clean.to_string(),
+            is_binary: false,
+            size,
+            content,
+        }),
+        Err(_) => Ok(BlobResponse {
+            branch: branch.to_string(),
+            path: clean.to_string(),
+            is_binary: true,
+            size,
+            content: String::new(),
+        }),
+    }
+}
+
+pub fn get_commits(bare_path: &Path, branch: &str, limit: usize) -> Result<Vec<CommitSummary>, String> {
+    if list_branches(bare_path).is_empty() {
+        return Ok(Vec::new());
+    }
+    let p_str = bare_path.to_string_lossy().to_string();
+    let limit_arg = format!("-n{}", limit.clamp(1, 200));
+    let Ok(bytes) = run_git_bytes(&[
+        "-C",
+        &p_str,
+        "log",
+        branch,
+        &limit_arg,
+        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1f%aI",
+    ]) else {
+        return Ok(Vec::new());
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut list = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\x1f').collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        list.push(CommitSummary {
+            hash: cols[0].to_string(),
+            short_hash: cols[1].to_string(),
+            message: cols[2].to_string(),
+            author: cols[3].to_string(),
+            date_relative: cols[4].to_string(),
+            date_iso: cols[5].to_string(),
+        });
+    }
+    Ok(list)
+}
+
+pub fn get_commit_diff(bare_path: &Path, hash: &str) -> Result<String, String> {
+    if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Hash commit invalide".to_string());
+    }
+    let p_str = bare_path.to_string_lossy().to_string();
+    let bytes = run_git_bytes(&["-C", &p_str, "show", "--stat=120", "--patch", hash])?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_repo_tree_blob_and_commits() {
+        let dir = std::env::temp_dir().join(format!("gitnook-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bare = dir.join("bare.git");
+        let work = dir.join("work");
+        init_bare_repo(&bare).unwrap();
+
+        run_git_bytes(&["clone", bare.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+        std::fs::write(work.join("README.md"), "# Hello GitNook\n").unwrap();
+        run_git_bytes(&["-C", work.to_str().unwrap(), "checkout", "-b", "main"]).unwrap();
+        run_git_bytes(&["-C", work.to_str().unwrap(), "add", "README.md"]).unwrap();
+        run_git_bytes(&[
+            "-C",
+            work.to_str().unwrap(),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "feat: initial readme",
+        ])
+        .unwrap();
+        run_git_bytes(&["-C", work.to_str().unwrap(), "push", "-u", "origin", "main"]).unwrap();
+
+        let tree = get_tree(&bare, "main", "").unwrap();
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(tree.readme_name.as_deref(), Some("README.md"));
+        assert!(tree.readme_content.unwrap().contains("Hello GitNook"));
+
+        let commits = get_commits(&bare, "main", 10).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].message, "feat: initial readme");
+
+        let diff = get_commit_diff(&bare, &commits[0].hash).unwrap();
+        assert!(diff.contains("+ # Hello GitNook") || diff.contains("+# Hello GitNook"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
