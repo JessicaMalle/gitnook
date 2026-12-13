@@ -14,9 +14,11 @@ A cozy, self-hosted Git forge in a single Rust binary + SQLite + embedded web UI
 
 ![GitNook Repo Light](https://raw.githubusercontent.com/JessicaMalle/gitnook/main/docs/screenshots/repo-light.png)
 
-## Companion Desktop Client
+## The Nook Family
 
-- **[GitNook Desktop](https://github.com/JessicaMalle/gitnook-desktop)**: visual macOS Git client (Dock + Menu Bar) with lightweight AI commits, multi-remote sync, and 1-click linking to your GitNook server.
+- **[GitNook](https://github.com/JessicaMalle/gitnook)** *(this repository)* — *"Not GitHub, just enough."* Self-hosted Git forge in a single Rust binary + SQLite + embedded SSH + Docker.
+- **[GitNook Desktop](https://github.com/JessicaMalle/gitnook-desktop)** — Visual macOS Git client (Dock + Menu Bar) with lightweight AI commits, multi-remote sync, and 1-click linking to your GitNook server.
+- **[NoteNook](https://github.com/JessicaMalle/notenook)** — Local-first Markdown notes (**Grimoires**), mental dump sanctuary, WYSIWYG editor, and todo lists, synced natively with GitNook or GitHub.
 
 ## Guided Linux VPS Setup (Recommended)
 
