@@ -39,11 +39,9 @@ fn extract_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
 }
 
 fn authenticate_http(db: &Db, headers: &HeaderMap) -> Option<User> {
-    let (username, secret) = extract_basic_auth(headers)?;
+    let (_username, secret) = extract_basic_auth(headers)?;
+    // Account passwords are never accepted on Git HTTP — only HTTP Access Tokens (gnp_...)
     if let Ok(Some(u)) = db.authenticate_pat(&secret) {
-        return Some(u);
-    }
-    if let Ok(Some(u)) = db.authenticate_password(&username, &secret) {
         return Some(u);
     }
     None
@@ -53,7 +51,9 @@ fn unauthorized_response() -> Response {
     Response::builder()
         .status(StatusCode::UNAUTHORIZED)
         .header(header::WWW_AUTHENTICATE, "Basic realm=\"GitNook\"")
-        .body(Body::from("Authentification requise"))
+        .body(Body::from(
+            "Authentification requise (utilisez un Token d'accès HTTP gnp_... ou SSH)",
+        ))
         .unwrap()
 }
 
@@ -85,7 +85,15 @@ fn authorize_git_access(
     let user = authenticate_http(&state.db, headers);
     if has_auth {
         if user.is_none() {
-            state.limiter.record_failure(&ip);
+            state
+                .limiter
+                .record_failure_with_log(&ip, "git-http", &format!("{owner}/{repo_name}"));
+            state.db.record_audit(
+                None,
+                "git_http_auth_fail",
+                &ip,
+                &format!("{owner}/{repo_name}"),
+            );
         } else {
             state.limiter.record_success(&ip);
         }
@@ -108,6 +116,21 @@ fn authorize_git_access(
         } else {
             StatusCode::FORBIDDEN.into_response()
         });
+    }
+    if write_needed {
+        state.db.record_audit(
+            user.as_ref().map(|u| u.id),
+            "git_http_push",
+            &ip,
+            &format!("{}/{}", repo.owner, repo.name),
+        );
+    } else if user.is_some() {
+        state.db.record_audit(
+            user.as_ref().map(|u| u.id),
+            "git_http_pull",
+            &ip,
+            &format!("{}/{}", repo.owner, repo.name),
+        );
     }
     let bare = repo_bare_path(&state.repos_dir, &repo.owner, &repo.name);
     if !bare.exists() {

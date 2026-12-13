@@ -4,7 +4,8 @@ use crate::git::{
     clone_bare_repo, get_blob, get_commit_diff, get_commits, get_raw_blob, get_tree,
     init_bare_repo, last_commit_meta, list_branches, repo_bare_path, resolve_branch,
 };
-use crate::security::AuthRateLimiter;
+use crate::security::{AuthRateLimiter, PendingTotpStore};
+use crate::totp;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -24,6 +25,7 @@ pub struct AppState {
     pub config: Config,
     pub db: Db,
     pub limiter: AuthRateLimiter,
+    pub pending_totp: PendingTotpStore,
 }
 
 #[derive(Serialize)]
@@ -144,33 +146,49 @@ fn build_session_cookie(session: &str, max_age: u64, headers: &HeaderMap, public
     format!("gitnook_session={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
 }
 
+fn header_user_agent(headers: &HeaderMap) -> String {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
 pub async fn auth_setup(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<AuthPayload>,
 ) -> Response {
     let ip = AuthRateLimiter::client_ip(&headers);
-    if state.limiter.check_allowed(&ip).is_err() {
+    if let Err(secs) = state.limiter.check_allowed(&ip) {
         return err_json(
             StatusCode::TOO_MANY_REQUESTS,
-            "Trop de tentatives, réessaie dans une minute",
+            format!("Trop de tentatives, réessaie dans {secs} s"),
         );
     }
     if state.db.user_count().unwrap_or(1) > 0 {
-        state.limiter.record_failure(&ip);
+        state
+            .limiter
+            .record_failure_with_log(&ip, "web-setup", "already_initialized");
         return err_json(StatusCode::FORBIDDEN, "GitNook est déjà initialisé");
     }
     let user = match state.db.create_user(&body.username, &body.password, true) {
         Ok(u) => u,
         Err(e) => {
-            state.limiter.record_failure(&ip);
+            state
+                .limiter
+                .record_failure_with_log(&ip, "web-setup", "bad_input");
             return err_json(StatusCode::BAD_REQUEST, e);
         }
     };
-    let Ok(session) = state.db.create_session(user.id) else {
+    let ua = header_user_agent(&headers);
+    let Ok(session) = state.db.create_session_with_meta(user.id, &ip, &ua) else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Session impossible");
     };
     state.limiter.record_success(&ip);
+    state
+        .db
+        .record_audit(Some(user.id), "admin_setup", &ip, &user.username);
     let cookie = build_session_cookie(&session, 2_592_000, &headers, &state.config.public_url);
     Response::builder()
         .status(StatusCode::OK)
@@ -188,20 +206,118 @@ pub async fn auth_login(
     Json(body): Json<AuthPayload>,
 ) -> Response {
     let ip = AuthRateLimiter::client_ip(&headers);
-    if state.limiter.check_allowed(&ip).is_err() {
+    if let Err(secs) = state.limiter.check_allowed(&ip) {
         return err_json(
             StatusCode::TOO_MANY_REQUESTS,
-            "Trop de tentatives, réessaie dans une minute",
+            format!("Trop de tentatives, réessaie dans {secs} s"),
         );
     }
     let Ok(Some(user)) = state.db.authenticate_password(&body.username, &body.password) else {
-        state.limiter.record_failure(&ip);
+        state
+            .limiter
+            .record_failure_with_log(&ip, "web-login", body.username.trim());
+        state
+            .db
+            .record_audit(None, "login_fail", &ip, body.username.trim());
         return err_json(StatusCode::UNAUTHORIZED, "Identifiants invalides");
     };
-    let Ok(session) = state.db.create_session(user.id) else {
+
+    if state.db.is_totp_enabled(user.id).unwrap_or(false) {
+        let challenge = state.pending_totp.create(user.id);
+        return Json(json!({
+            "requires_2fa": true,
+            "challenge": challenge,
+        }))
+        .into_response();
+    }
+
+    let ua = header_user_agent(&headers);
+    let Ok(session) = state.db.create_session_with_meta(user.id, &ip, &ua) else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Session impossible");
     };
     state.limiter.record_success(&ip);
+    state
+        .db
+        .record_audit(Some(user.id), "login_ok", &ip, &user.username);
+    let cookie = build_session_cookie(&session, 2_592_000, &headers, &state.config.public_url);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::SET_COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            serde_json::to_string(&json!({ "user": user })).unwrap(),
+        ))
+        .unwrap()
+}
+
+#[derive(Deserialize)]
+pub struct Verify2faPayload {
+    pub challenge: String,
+    pub code: String,
+}
+
+pub async fn auth_verify_2fa(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Verify2faPayload>,
+) -> Response {
+    let ip = AuthRateLimiter::client_ip(&headers);
+    if let Err(secs) = state.limiter.check_allowed(&ip) {
+        return err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Trop de tentatives, réessaie dans {secs} s"),
+        );
+    }
+    let Some(user_id) = state.pending_totp.peek_user_id(&body.challenge) else {
+        return err_json(
+            StatusCode::UNAUTHORIZED,
+            "Session 2FA expirée — reconnecte-toi",
+        );
+    };
+
+    let totp_ok = match state.db.get_totp_secret(user_id) {
+        Ok(Some(secret)) => totp::verify_totp(&secret, &body.code),
+        _ => false,
+    };
+    let used_recovery = if !totp_ok {
+        state
+            .db
+            .consume_recovery_code(user_id, &body.code)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if !totp_ok && !used_recovery {
+        state
+            .limiter
+            .record_failure_with_log(&ip, "web-2fa", "bad_code");
+        state
+            .db
+            .record_audit(Some(user_id), "login_2fa_fail", &ip, "Code 2FA invalide");
+        return err_json(StatusCode::UNAUTHORIZED, "Code 2FA ou de secours invalide");
+    }
+
+    let _ = state.pending_totp.consume(&body.challenge);
+    let Ok(Some(user)) = state.db.get_user_by_id(user_id) else {
+        return err_json(StatusCode::UNAUTHORIZED, "Utilisateur introuvable");
+    };
+    let ua = header_user_agent(&headers);
+    let Ok(session) = state.db.create_session_with_meta(user.id, &ip, &ua) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Session impossible");
+    };
+    state.limiter.record_success(&ip);
+    state.db.record_audit(
+        Some(user.id),
+        if used_recovery {
+            "login_recovery_ok"
+        } else {
+            "login_2fa_ok"
+        },
+        &ip,
+        &user.username,
+    );
+
     let cookie = build_session_cookie(&session, 2_592_000, &headers, &state.config.public_url);
     Response::builder()
         .status(StatusCode::OK)
@@ -502,6 +618,7 @@ pub async fn list_tokens(State(state): State<AppState>, headers: HeaderMap) -> R
 #[derive(Deserialize)]
 pub struct CreateTokenPayload {
     pub name: String,
+    pub expires_days: Option<i64>,
 }
 
 pub async fn create_token(
@@ -512,8 +629,17 @@ pub async fn create_token(
     let Some(user) = current_user(&state, &headers) else {
         return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
     };
-    match state.db.create_access_token(user.id, &body.name) {
-        Ok((token, info)) => Json(json!({ "token": token, "info": info })).into_response(),
+    let ip = AuthRateLimiter::client_ip(&headers);
+    match state
+        .db
+        .create_access_token(user.id, &body.name, body.expires_days)
+    {
+        Ok((token, info)) => {
+            state
+                .db
+                .record_audit(Some(user.id), "token_created", &ip, &info.name);
+            Json(json!({ "token": token, "info": info })).into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -526,7 +652,11 @@ pub async fn delete_token(
     let Some(user) = current_user(&state, &headers) else {
         return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
     };
+    let ip = AuthRateLimiter::client_ip(&headers);
     let _ = state.db.delete_access_token(user.id, id);
+    state
+        .db
+        .record_audit(Some(user.id), "token_deleted", &ip, &format!("id={id}"));
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -554,8 +684,14 @@ pub async fn add_ssh_key(
     let Some(user) = current_user(&state, &headers) else {
         return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
     };
+    let ip = AuthRateLimiter::client_ip(&headers);
     match state.db.add_ssh_key(user.id, &body.title, &body.public_key) {
-        Ok(info) => Json(info).into_response(),
+        Ok(info) => {
+            state
+                .db
+                .record_audit(Some(user.id), "ssh_key_added", &ip, &info.title);
+            Json(info).into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -568,8 +704,182 @@ pub async fn delete_ssh_key(
     let Some(user) = current_user(&state, &headers) else {
         return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
     };
+    let ip = AuthRateLimiter::client_ip(&headers);
     let _ = state.db.delete_ssh_key(user.id, id);
+    state
+        .db
+        .record_audit(Some(user.id), "ssh_key_deleted", &ip, &format!("id={id}"));
     Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn security_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = current_user(&state, &headers) else {
+        return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
+    };
+    let totp_enabled = state.db.is_totp_enabled(user.id).unwrap_or(false);
+    let recovery_codes_remaining = state.db.count_recovery_codes(user.id).unwrap_or(0);
+    let cookie = extract_session_cookie(&headers);
+    let sessions = state
+        .db
+        .list_sessions(user.id, cookie.as_deref())
+        .unwrap_or_default();
+    let audit_logs = state
+        .db
+        .list_audit_logs(user.id, user.is_admin, 50)
+        .unwrap_or_default();
+    Json(json!({
+        "totp_enabled": totp_enabled,
+        "recovery_codes_remaining": recovery_codes_remaining,
+        "sessions": sessions,
+        "audit_logs": audit_logs,
+    }))
+    .into_response()
+}
+
+pub async fn security_2fa_setup(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = current_user(&state, &headers) else {
+        return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
+    };
+    let secret = totp::generate_base32_secret();
+    if let Err(e) = state.db.set_totp_pending_secret(user.id, &secret) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    let uri = totp::build_otpauth_uri("GitNook", &user.username, &secret);
+    let qr_data_uri = match totp::qr_svg_data_uri(&uri) {
+        Ok(u) => u,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    Json(json!({
+        "secret": secret,
+        "otpauth_uri": uri,
+        "qr_data_uri": qr_data_uri,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct Enable2faPayload {
+    pub code: String,
+}
+
+pub async fn security_2fa_enable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Enable2faPayload>,
+) -> Response {
+    let Some(user) = current_user(&state, &headers) else {
+        return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
+    };
+    let Ok(Some(pending_secret)) = state.db.get_totp_pending_secret(user.id) else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "Aucune configuration 2FA en cours — relance l'assistant",
+        );
+    };
+    if !totp::verify_totp(&pending_secret, &body.code) {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "Code à 6 chiffres invalide (vérifie l'heure de ton appareil)",
+        );
+    }
+    let recovery_codes = totp::generate_recovery_codes(8);
+    if let Err(e) = state
+        .db
+        .enable_totp_with_recovery_codes(user.id, &pending_secret, &recovery_codes)
+    {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    let ip = AuthRateLimiter::client_ip(&headers);
+    state
+        .db
+        .record_audit(Some(user.id), "2fa_enabled", &ip, &user.username);
+    Json(json!({ "recovery_codes": recovery_codes })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct Disable2faPayload {
+    pub password: String,
+    pub code: String,
+}
+
+pub async fn security_2fa_disable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Disable2faPayload>,
+) -> Response {
+    let Some(user) = current_user(&state, &headers) else {
+        return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
+    };
+    if !state
+        .db
+        .verify_user_password(user.id, &body.password)
+        .unwrap_or(false)
+    {
+        return err_json(StatusCode::UNAUTHORIZED, "Mot de passe incorrect");
+    }
+    let totp_ok = match state.db.get_totp_secret(user.id) {
+        Ok(Some(secret)) => totp::verify_totp(&secret, &body.code),
+        _ => false,
+    };
+    let rec_ok = if !totp_ok {
+        state
+            .db
+            .consume_recovery_code(user.id, &body.code)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !totp_ok && !rec_ok {
+        return err_json(StatusCode::UNAUTHORIZED, "Code 2FA ou de secours invalide");
+    }
+    if let Err(e) = state.db.disable_totp(user.id) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    let ip = AuthRateLimiter::client_ip(&headers);
+    state
+        .db
+        .record_audit(Some(user.id), "2fa_disabled", &ip, &user.username);
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn security_revoke_session(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = current_user(&state, &headers) else {
+        return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
+    };
+    if let Err(e) = state.db.revoke_session_by_prefix(user.id, &session_id) {
+        return err_json(StatusCode::BAD_REQUEST, e);
+    }
+    let ip = AuthRateLimiter::client_ip(&headers);
+    state
+        .db
+        .record_audit(Some(user.id), "session_revoked", &ip, &session_id);
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn security_revoke_other_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = current_user(&state, &headers) else {
+        return err_json(StatusCode::UNAUTHORIZED, "Connexion requise");
+    };
+    let cookie = extract_session_cookie(&headers);
+    let count = state
+        .db
+        .revoke_other_sessions(user.id, cookie.as_deref())
+        .unwrap_or(0);
+    let ip = AuthRateLimiter::client_ip(&headers);
+    state.db.record_audit(
+        Some(user.id),
+        "sessions_revoked_other",
+        &ip,
+        &format!("count={count}"),
+    );
+    Json(json!({ "revoked": count })).into_response()
 }
 
 pub async fn admin_list_users(State(state): State<AppState>, headers: HeaderMap) -> Response {

@@ -3,8 +3,11 @@ import type {
   AuthMeResponse,
   BlobResponse,
   CommitSummary,
+  LoginResponse,
   RepoSummary,
+  SecurityStatusResponse,
   SshKeyInfo,
+  TotpSetupResponse,
   TreeResponse,
   UserInfo,
 } from "./types";
@@ -46,9 +49,14 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   login: (username: string, password: string) =>
-    req<{ user: UserInfo }>("/api/auth/login", {
+    req<LoginResponse>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ username, password }),
+    }),
+  verify2fa: (challenge: string, code: string) =>
+    req<{ user: UserInfo }>("/api/auth/verify-2fa", {
+      method: "POST",
+      body: JSON.stringify({ challenge, code }),
     }),
   logout: () => req<void>("/api/auth/logout", { method: "POST" }),
 
@@ -106,12 +114,31 @@ export const api = {
     ),
 
   listTokens: () => req<AccessTokenInfo[]>("/api/tokens"),
-  createToken: (name: string) =>
+  createToken: (name: string, expires_days: number | null = null) =>
     req<{ token: string; info: AccessTokenInfo }>("/api/tokens", {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, expires_days }),
     }),
   deleteToken: (id: number) => req<void>(`/api/tokens/${id}`, { method: "DELETE" }),
+
+  getSecurityStatus: () => req<SecurityStatusResponse>("/api/security/status"),
+  setup2fa: () => req<TotpSetupResponse>("/api/security/2fa/setup", { method: "POST" }),
+  enable2fa: (code: string) =>
+    req<{ recovery_codes: string[] }>("/api/security/2fa/enable", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+  disable2fa: (password: string, code: string) =>
+    req<{ ok: boolean }>("/api/security/2fa/disable", {
+      method: "POST",
+      body: JSON.stringify({ password, code }),
+    }),
+  revokeSession: (sessionId: string) =>
+    req<{ ok: boolean }>(`/api/security/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    }),
+  revokeOtherSessions: () =>
+    req<{ revoked: number }>("/api/security/sessions/revoke-all", { method: "POST" }),
 
   listSshKeys: () => req<SshKeyInfo[]>("/api/ssh-keys"),
   addSshKey: (title: string, public_key: string) =>

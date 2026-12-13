@@ -39,14 +39,30 @@ pub struct RepoRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessTokenInfo {
     pub id: i64,
-    pub name: string_alias::Str,
+    pub name: String,
     pub token_prefix: String,
     pub created_at: String,
     pub last_used_at: Option<String>,
+    pub expires_at: Option<String>,
 }
 
-mod string_alias {
-    pub type Str = String;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub ip: String,
+    pub user_agent: String,
+    pub created_at: String,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub username: Option<String>,
+    pub event: String,
+    pub ip: String,
+    pub detail: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,11 +102,16 @@ impl Db {
                 username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 password_hash TEXT NOT NULL,
                 is_admin INTEGER NOT NULL DEFAULT 0,
+                totp_secret TEXT,
+                totp_pending_secret TEXT,
+                totp_enabled INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                ip TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             CREATE TABLE IF NOT EXISTS access_tokens (
@@ -100,7 +121,8 @@ impl Db {
                 token_prefix TEXT NOT NULL,
                 token_hash TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                last_used_at TEXT
+                last_used_at TEXT,
+                expires_at TEXT
             );
             CREATE TABLE IF NOT EXISTS ssh_keys (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -127,9 +149,29 @@ impl Db {
                 role TEXT NOT NULL DEFAULT 'write',
                 PRIMARY KEY (repo_id, user_id)
             );
+            CREATE TABLE IF NOT EXISTS recovery_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                code_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                event TEXT NOT NULL,
+                ip TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
             ",
         )
         .map_err(|e| format!("Migration SQLite: {e}"))?;
+
+        add_column_if_missing(&conn, "users", "totp_secret TEXT")?;
+        add_column_if_missing(&conn, "users", "totp_pending_secret TEXT")?;
+        add_column_if_missing(&conn, "users", "totp_enabled INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&conn, "sessions", "ip TEXT NOT NULL DEFAULT ''")?;
+        add_column_if_missing(&conn, "sessions", "user_agent TEXT NOT NULL DEFAULT ''")?;
+        add_column_if_missing(&conn, "access_tokens", "expires_at TEXT")?;
         Ok(())
     }
 
@@ -214,20 +256,93 @@ impl Db {
         }
     }
 
-    pub fn create_session(&self, user_id: i64) -> Result<String, String> {
+    pub fn create_session_with_meta(
+        &self,
+        user_id: i64,
+        ip: &str,
+        user_agent: &str,
+    ) -> Result<String, String> {
         let raw = random_token("gns");
         let hash = sha256_hex(&raw);
+        let ua_clean: String = user_agent.trim().chars().take(160).collect();
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let _ = conn.execute(
             "DELETE FROM sessions WHERE created_at <= datetime('now', '-30 days')",
             [],
         );
         conn.execute(
-            "INSERT INTO sessions (token_hash, user_id) VALUES (?1, ?2)",
-            params![hash, user_id],
+            "INSERT INTO sessions (token_hash, user_id, ip, user_agent) VALUES (?1, ?2, ?3, ?4)",
+            params![hash, user_id, ip.trim(), ua_clean],
         )
         .map_err(|e| e.to_string())?;
         Ok(raw)
+    }
+
+    pub fn list_sessions(
+        &self,
+        user_id: i64,
+        current_raw_token: Option<&str>,
+    ) -> Result<Vec<SessionInfo>, String> {
+        let current_hash = current_raw_token.map(sha256_hex);
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT token_hash, ip, user_agent, created_at
+                 FROM sessions
+                 WHERE user_id = ?1 AND created_at > datetime('now', '-30 days')
+                 ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                let th: String = r.get(0)?;
+                let prefix: String = th.chars().take(16).collect();
+                let is_current = current_hash.as_ref().is_some_and(|ch| ch == &th);
+                Ok(SessionInfo {
+                    session_id: prefix,
+                    ip: r.get(1)?,
+                    user_agent: r.get(2)?,
+                    created_at: r.get(3)?,
+                    is_current,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn revoke_session_by_prefix(&self, user_id: i64, session_id_prefix: &str) -> Result<(), String> {
+        let clean = session_id_prefix.trim();
+        if clean.len() != 16 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Identifiant de session invalide".to_string());
+        }
+        let pattern = format!("{clean}%");
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND token_hash LIKE ?2",
+            params![user_id, pattern],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn revoke_other_sessions(
+        &self,
+        user_id: i64,
+        keep_raw_token: Option<&str>,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let deleted = if let Some(raw) = keep_raw_token {
+            let keep_hash = sha256_hex(raw);
+            conn.execute(
+                "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+                params![user_id, keep_hash],
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])
+                .map_err(|e| e.to_string())?
+        };
+        Ok(deleted)
     }
 
     pub fn get_user_by_session(&self, raw_token: &str) -> Result<Option<User>, String> {
@@ -259,7 +374,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn create_access_token(&self, user_id: i64, name: &str) -> Result<(String, AccessTokenInfo), String> {
+    pub fn create_access_token(
+        &self,
+        user_id: i64,
+        name: &str,
+        expires_days: Option<i64>,
+    ) -> Result<(String, AccessTokenInfo), String> {
         let clean = name.trim();
         if clean.is_empty() {
             return Err("Le nom du token est requis".to_string());
@@ -268,15 +388,31 @@ impl Db {
         let prefix = raw.chars().take(10).collect::<String>();
         let hash = sha256_hex(&raw);
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO access_tokens (user_id, name, token_prefix, token_hash) VALUES (?1, ?2, ?3, ?4)",
-            params![user_id, clean, prefix, hash],
-        )
-        .map_err(|e| e.to_string())?;
+
+        if let Some(days) = expires_days {
+            if !(1..=3650).contains(&days) {
+                return Err("Durée d'expiration invalide (1 à 3650 jours)".to_string());
+            }
+            let offset = format!("+{days} days");
+            conn.execute(
+                "INSERT INTO access_tokens (user_id, name, token_prefix, token_hash, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, datetime('now', ?5))",
+                params![user_id, clean, prefix, hash, offset],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "INSERT INTO access_tokens (user_id, name, token_prefix, token_hash, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL)",
+                params![user_id, clean, prefix, hash],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
         let id = conn.last_insert_rowid();
         let info = conn
             .query_row(
-                "SELECT id, name, token_prefix, created_at, last_used_at FROM access_tokens WHERE id = ?1",
+                "SELECT id, name, token_prefix, created_at, last_used_at, expires_at FROM access_tokens WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok(AccessTokenInfo {
@@ -285,6 +421,7 @@ impl Db {
                         token_prefix: r.get(2)?,
                         created_at: r.get(3)?,
                         last_used_at: r.get(4)?,
+                        expires_at: r.get(5)?,
                     })
                 },
             )
@@ -296,7 +433,7 @@ impl Db {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, token_prefix, created_at, last_used_at
+                "SELECT id, name, token_prefix, created_at, last_used_at, expires_at
                  FROM access_tokens WHERE user_id = ?1 ORDER BY id DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -308,6 +445,7 @@ impl Db {
                     token_prefix: r.get(2)?,
                     created_at: r.get(3)?,
                     last_used_at: r.get(4)?,
+                    expires_at: r.get(5)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -331,7 +469,7 @@ impl Db {
             .query_row(
                 "SELECT u.id, u.username, u.is_admin, u.created_at
                  FROM access_tokens t JOIN users u ON u.id = t.user_id
-                 WHERE t.token_hash = ?1",
+                 WHERE t.token_hash = ?1 AND (t.expires_at IS NULL OR t.expires_at > datetime('now'))",
                 params![hash],
                 |r| {
                     Ok(User {
@@ -581,6 +719,236 @@ impl Db {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn get_user_by_id(&self, user_id: i64) -> Result<Option<User>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, username, is_admin, created_at FROM users WHERE id = ?1",
+            params![user_id],
+            |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    is_admin: r.get::<_, i64>(2)? != 0,
+                    created_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn verify_user_password(&self, user_id: i64, password: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let hash: Option<String> = conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(hash.is_some_and(|h| verify_password(password, &h)))
+    }
+
+    pub fn is_totp_enabled(&self, user_id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let flag: Option<i64> = conn
+            .query_row(
+                "SELECT totp_enabled FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(flag.unwrap_or(0) != 0)
+    }
+
+    pub fn get_totp_secret(&self, user_id: i64) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT totp_secret FROM users WHERE id = ?1 AND totp_enabled = 1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+        .map(|opt| opt.flatten())
+    }
+
+    pub fn set_totp_pending_secret(&self, user_id: i64, secret: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE users SET totp_pending_secret = ?1 WHERE id = ?2",
+            params![secret, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_totp_pending_secret(&self, user_id: i64) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT totp_pending_secret FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+        .map(|opt| opt.flatten())
+    }
+
+    pub fn enable_totp_with_recovery_codes(
+        &self,
+        user_id: i64,
+        secret: &str,
+        recovery_codes: &[String],
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE users SET totp_secret = ?1, totp_pending_secret = NULL, totp_enabled = 1 WHERE id = ?2",
+            params![secret, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM recovery_codes WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+        for code in recovery_codes {
+            let normalized = code.trim().replace(['-', ' '], "").to_ascii_uppercase();
+            let hash = sha256_hex(&normalized);
+            conn.execute(
+                "INSERT INTO recovery_codes (user_id, code_hash) VALUES (?1, ?2)",
+                params![user_id, hash],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn disable_totp(&self, user_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_enabled = 0 WHERE id = ?1",
+            params![user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM recovery_codes WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn count_recovery_codes(&self, user_id: i64) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM recovery_codes WHERE user_id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn consume_recovery_code(&self, user_id: i64, raw_code: &str) -> Result<bool, String> {
+        let normalized = raw_code.trim().replace(['-', ' '], "").to_ascii_uppercase();
+        if normalized.len() < 6 {
+            return Ok(false);
+        }
+        let hash = sha256_hex(&normalized);
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM recovery_codes WHERE user_id = ?1 AND code_hash = ?2 LIMIT 1",
+                params![user_id, hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(code_id) = id {
+            conn.execute("DELETE FROM recovery_codes WHERE id = ?1", params![code_id])
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn record_audit(&self, user_id: Option<i64>, event: &str, ip: &str, detail: &str) {
+        let Ok(conn) = self.conn.lock() else {
+            return;
+        };
+        let detail_clean: String = detail.trim().chars().take(200).collect();
+        let _ = conn.execute(
+            "INSERT INTO audit_logs (user_id, event, ip, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![user_id, event.trim(), ip.trim(), detail_clean],
+        );
+        let _ = conn.execute(
+            "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 500)",
+            [],
+        );
+    }
+
+    pub fn list_audit_logs(
+        &self,
+        user_id: i64,
+        is_admin: bool,
+        limit: usize,
+    ) -> Result<Vec<AuditLogEntry>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let lim = limit.clamp(1, 100) as i64;
+        if is_admin {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.id, u.username, a.event, a.ip, a.detail, a.created_at
+                     FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+                     ORDER BY a.id DESC LIMIT ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![lim], |r| {
+                    Ok(AuditLogEntry {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        event: r.get(2)?,
+                        ip: r.get(3)?,
+                        detail: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.id, u.username, a.event, a.ip, a.detail, a.created_at
+                     FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+                     WHERE a.user_id = ?1
+                     ORDER BY a.id DESC LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![user_id, lim], |r| {
+                    Ok(AuditLogEntry {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        event: r.get(2)?,
+                        ip: r.get(3)?,
+                        detail: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn add_column_if_missing(conn: &Connection, table: &str, column_def: &str) -> Result<(), String> {
+    let sql = format!("ALTER TABLE {table} ADD COLUMN {column_def}");
+    match conn.execute(&sql, []) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
+        Err(e) => Err(format!("Migration {table}.{column_def}: {e}")),
+    }
 }
 
 fn can_read_repo_with_conn(conn: &Connection, repo: &RepoRecord, viewer: Option<&User>) -> bool {
@@ -675,10 +1043,53 @@ mod tests {
         assert!(db.authenticate_password("jessica", "supersecret").unwrap().is_some());
         assert!(db.authenticate_password("jessica", "wrong").unwrap().is_none());
 
-        let (raw_pat, info) = db.create_access_token(admin.id, "laptop").unwrap();
+        let (raw_pat, info) = db.create_access_token(admin.id, "laptop", Some(30)).unwrap();
         assert!(raw_pat.starts_with("gnp_"));
         assert_eq!(info.name, "laptop");
+        assert!(info.expires_at.is_some());
         assert!(db.authenticate_pat(&raw_pat).unwrap().is_some());
+
+        // Expired token cannot authenticate
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO access_tokens (user_id, name, token_prefix, token_hash, expires_at)
+                 VALUES (?1, 'expired', 'gnp_exp', ?2, datetime('now', '-1 day'))",
+                params![admin.id, sha256_hex("gnp_expired_secret")],
+            )
+            .unwrap();
+        }
+        assert!(db.authenticate_pat("gnp_expired_secret").unwrap().is_none());
+
+        // Sessions & revocation
+        let s1 = db.create_session_with_meta(admin.id, "1.2.3.4", "Firefox").unwrap();
+        let s2 = db.create_session_with_meta(admin.id, "5.6.7.8", "Safari").unwrap();
+        assert_eq!(db.list_sessions(admin.id, Some(&s1)).unwrap().len(), 2);
+        assert_eq!(db.revoke_other_sessions(admin.id, Some(&s1)).unwrap(), 1);
+        assert!(db.get_user_by_session(&s1).unwrap().is_some());
+        assert!(db.get_user_by_session(&s2).unwrap().is_none());
+
+        // 2FA & recovery codes
+        db.set_totp_pending_secret(admin.id, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+            .unwrap();
+        db.enable_totp_with_recovery_codes(
+            admin.id,
+            "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            &["ABCD-1234".to_string(), "EF56-7890".to_string()],
+        )
+        .unwrap();
+        assert!(db.is_totp_enabled(admin.id).unwrap());
+        assert_eq!(db.count_recovery_codes(admin.id).unwrap(), 2);
+        assert!(db.consume_recovery_code(admin.id, "abcd1234").unwrap());
+        assert!(!db.consume_recovery_code(admin.id, "abcd1234").unwrap());
+        assert_eq!(db.count_recovery_codes(admin.id).unwrap(), 1);
+        db.disable_totp(admin.id).unwrap();
+        assert!(!db.is_totp_enabled(admin.id).unwrap());
+
+        // Audit logs
+        db.record_audit(Some(admin.id), "login_ok", "1.2.3.4", "jessica");
+        let logs = db.list_audit_logs(admin.id, true, 10).unwrap();
+        assert_eq!(logs[0].event, "login_ok");
 
         let fake_key = format!(
             "ssh-ed25519 {} jessica@mac",

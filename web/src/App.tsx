@@ -58,6 +58,8 @@ export function App() {
 
   const [authUser, setAuthUser] = useState("");
   const [authPass, setAuthPass] = useState("");
+  const [authChallenge, setAuthChallenge] = useState<string | null>(null);
+  const [auth2faCode, setAuth2faCode] = useState("");
   const [authErr, setAuthErr] = useState("");
 
   useEffect(() => {
@@ -88,11 +90,25 @@ export function App() {
     try {
       if (meta.needs_setup) {
         await api.setupAdmin(authUser.trim(), authPass);
+        setAuthPass("");
+        await refresh();
+      } else if (authChallenge) {
+        await api.verify2fa(authChallenge, auth2faCode.trim());
+        setAuthChallenge(null);
+        setAuth2faCode("");
+        setAuthPass("");
+        await refresh();
       } else {
-        await api.login(authUser.trim(), authPass);
+        const res = await api.login(authUser.trim(), authPass);
+        if (res.requires_2fa && res.challenge) {
+          setAuthChallenge(res.challenge);
+          setAuth2faCode("");
+          setAuthPass("");
+          return;
+        }
+        setAuthPass("");
+        await refresh();
       }
-      setAuthPass("");
-      await refresh();
     } catch (err) {
       setAuthErr(err instanceof Error ? err.message : String(err));
     }
@@ -206,36 +222,74 @@ export function App() {
               <img src="/nooki.png" alt="Nooki" className="auth-avatar" />
               <div>
                 <h2 style={{ margin: 0, fontSize: 17 }}>
-                  {meta.needs_setup ? "Créer le compte admin" : "Connexion à GitNook"}
+                  {meta.needs_setup
+                    ? "Créer le compte admin"
+                    : authChallenge
+                      ? "Vérification 2FA"
+                      : "Connexion à GitNook"}
                 </h2>
                 <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   {meta.needs_setup
                     ? "Premier démarrage : configure ton utilisateur principal."
-                    : "Instance privée — connecte-toi pour accéder à tes dépôts."}
+                    : authChallenge
+                      ? "Entre le code à 6 chiffres de ton application d'authentification (ou un code de secours)."
+                      : "Instance privée — connecte-toi pour accéder à tes dépôts."}
                 </div>
               </div>
             </div>
             {authErr && <div className="alert-err">{authErr}</div>}
-            <input
-              className="input"
-              placeholder="Nom d'utilisateur"
-              value={authUser}
-              onChange={(e) => setAuthUser(e.target.value)}
-              required
-              autoFocus
-            />
-            <input
-              type="password"
-              className="input"
-              placeholder="Mot de passe (min. 8 caractères)"
-              value={authPass}
-              onChange={(e) => setAuthPass(e.target.value)}
-              required
-            />
-            <button type="submit" className="btn-primary">
-              <LogIn size={15} />
-              {meta.needs_setup ? "Initialiser GitNook" : "Se connecter"}
-            </button>
+            {authChallenge ? (
+              <>
+                <input
+                  className="input mono"
+                  placeholder="Code à 6 chiffres ou XXXX-XXXX"
+                  value={auth2faCode}
+                  onChange={(e) => setAuth2faCode(e.target.value)}
+                  required
+                  autoFocus
+                />
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => {
+                      setAuthChallenge(null);
+                      setAuth2faCode("");
+                      setAuthErr("");
+                    }}
+                  >
+                    Retour
+                  </button>
+                  <button type="submit" className="btn-primary" style={{ flex: 1 }}>
+                    <LogIn size={15} />
+                    Valider la connexion
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <input
+                  className="input"
+                  placeholder="Nom d'utilisateur"
+                  value={authUser}
+                  onChange={(e) => setAuthUser(e.target.value)}
+                  required
+                  autoFocus
+                />
+                <input
+                  type="password"
+                  className="input"
+                  placeholder="Mot de passe (min. 8 caractères)"
+                  value={authPass}
+                  onChange={(e) => setAuthPass(e.target.value)}
+                  required
+                />
+                <button type="submit" className="btn-primary">
+                  <LogIn size={15} />
+                  {meta.needs_setup ? "Initialiser GitNook" : "Se connecter"}
+                </button>
+              </>
+            )}
           </form>
         </div>
       ) : route.view === "settings" && meta.user ? (

@@ -1,5 +1,6 @@
 use crate::db::{Db, User};
 use crate::git::repo_bare_path;
+use crate::security::AuthRateLimiter;
 use async_trait::async_trait;
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, CryptoVec};
@@ -19,15 +20,21 @@ use tokio::sync::Mutex;
 pub struct SshServer {
     pub db: Db,
     pub repos_dir: PathBuf,
+    pub limiter: AuthRateLimiter,
 }
 
 impl russh::server::Server for SshServer {
     type Handler = SshClientHandler;
 
-    fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
+    fn new_client(&mut self, peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
+        let peer_ip = peer_addr
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
         SshClientHandler {
             db: self.db.clone(),
             repos_dir: self.repos_dir.clone(),
+            limiter: self.limiter.clone(),
+            peer_ip,
             user: None,
             stdin_pipes: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -37,6 +44,8 @@ impl russh::server::Server for SshServer {
 pub struct SshClientHandler {
     db: Db,
     repos_dir: PathBuf,
+    limiter: AuthRateLimiter,
+    peer_ip: String,
     user: Option<User>,
     stdin_pipes: Arc<Mutex<HashMap<ChannelId, ChildStdin>>>,
 }
@@ -74,6 +83,11 @@ impl russh::server::Handler for SshClientHandler {
         _user: &str,
         public_key: &PublicKey,
     ) -> Result<Auth, Self::Error> {
+        if self.limiter.check_allowed(&self.peer_ip).is_err() {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+            });
+        }
         let raw_bytes = public_key.public_key_bytes();
         let digest = Sha256::digest(&raw_bytes);
         let fp = format!(
@@ -81,9 +95,16 @@ impl russh::server::Handler for SshClientHandler {
             base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
         );
         if let Ok(Some(u)) = self.db.find_user_by_ssh_fingerprint(&fp) {
+            self.limiter.record_success(&self.peer_ip);
+            self.db
+                .record_audit(Some(u.id), "ssh_auth_ok", &self.peer_ip, &u.username);
             self.user = Some(u);
             Ok(Auth::Accept)
         } else {
+            self.limiter
+                .record_failure_with_log(&self.peer_ip, "ssh", "unknown_key");
+            self.db
+                .record_audit(None, "ssh_auth_fail", &self.peer_ip, "Clé SSH inconnue");
             Ok(Auth::Reject {
                 proceed_with_methods: None,
             })
@@ -147,6 +168,17 @@ impl russh::server::Handler for SshClientHandler {
             let _ = session.close(channel);
             return Ok(());
         }
+
+        self.db.record_audit(
+            self.user.as_ref().map(|u| u.id),
+            if write_needed {
+                "ssh_git_write"
+            } else {
+                "ssh_git_read"
+            },
+            &self.peer_ip,
+            &format!("{}/{}", repo.owner, repo.name),
+        );
 
         let bare = repo_bare_path(&self.repos_dir, &repo.owner, &repo.name);
         let Ok(mut child) = Command::new(service)
@@ -274,6 +306,7 @@ pub async fn run_ssh_server(
     host_key_path: PathBuf,
     db: Db,
     repos_dir: PathBuf,
+    limiter: AuthRateLimiter,
 ) -> Result<(), String> {
     let key = load_or_generate_host_key(&host_key_path)?;
     let config = Arc::new(russh::server::Config {
@@ -281,7 +314,11 @@ pub async fn run_ssh_server(
         keys: vec![key],
         ..Default::default()
     });
-    let mut server = SshServer { db, repos_dir };
+    let mut server = SshServer {
+        db,
+        repos_dir,
+        limiter,
+    };
     server
         .run_on_address(config, addr.as_str())
         .await

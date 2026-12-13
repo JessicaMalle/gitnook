@@ -5,13 +5,23 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use rand::RngCore;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Debug)]
+struct RateEntry {
+    failures: u32,
+    strikes: u32,
+    first_at: Instant,
+    blocked_until: Option<Instant>,
+}
+
 #[derive(Clone)]
 pub struct AuthRateLimiter {
-    inner: Arc<Mutex<HashMap<String, (u32, Instant, Option<Instant>)>>>,
+    inner: Arc<Mutex<HashMap<String, RateEntry>>>,
 }
 
 impl Default for AuthRateLimiter {
@@ -21,14 +31,22 @@ impl Default for AuthRateLimiter {
 }
 
 impl AuthRateLimiter {
-    const MAX_ATTEMPTS: u32 = 8;
+    const MAX_ATTEMPTS: u32 = 6;
     const WINDOW: Duration = Duration::from_secs(60);
-    const BLOCK_DURATION: Duration = Duration::from_secs(60);
-    const PRUNE_AGE: Duration = Duration::from_secs(300);
+    const PRUNE_AGE: Duration = Duration::from_secs(90_000);
 
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn block_duration_for_strike(strike: u32) -> Duration {
+        match strike {
+            0 | 1 => Duration::from_secs(60),
+            2 => Duration::from_secs(300),
+            3 => Duration::from_secs(1800),
+            _ => Duration::from_secs(86400),
         }
     }
 
@@ -53,41 +71,61 @@ impl AuthRateLimiter {
         };
         let now = Instant::now();
         if map.len() > 256 {
-            map.retain(|_, (_, first_at, blocked_until)| {
-                let block_active = blocked_until.is_some_and(|until| now < until);
-                block_active || now.duration_since(*first_at) <= Self::PRUNE_AGE
+            map.retain(|_, e| {
+                let block_active = e.blocked_until.is_some_and(|until| now < until);
+                block_active || now.duration_since(e.first_at) <= Self::PRUNE_AGE
             });
         }
-        if let Some((count, first_at, blocked_until)) = map.get_mut(ip) {
-            if let Some(until) = *blocked_until {
+        if let Some(entry) = map.get_mut(ip) {
+            if let Some(until) = entry.blocked_until {
                 if now < until {
                     let secs = until.duration_since(now).as_secs().max(1);
                     return Err(secs);
                 }
-                *count = 0;
-                *first_at = now;
-                *blocked_until = None;
-            } else if now.duration_since(*first_at) > Self::WINDOW {
-                *count = 0;
-                *first_at = now;
+                entry.failures = 0;
+                entry.first_at = now;
+                entry.blocked_until = None;
+            } else if now.duration_since(entry.first_at) > Self::WINDOW {
+                entry.failures = 0;
+                entry.first_at = now;
             }
         }
         Ok(())
     }
 
-    pub fn record_failure(&self, ip: &str) {
+    pub fn record_failure_with_log(&self, ip: &str, service: &str, detail: &str) {
+        eprintln!("[SECURITY] AUTH_FAIL service={service} ip={ip} detail={detail}");
+        self.record_failure_internal(ip, Some(service));
+    }
+
+    fn record_failure_internal(&self, ip: &str, service: Option<&str>) {
         let Ok(mut map) = self.inner.lock() else {
             return;
         };
         let now = Instant::now();
-        let entry = map.entry(ip.to_string()).or_insert((0, now, None));
-        if now.duration_since(entry.1) > Self::WINDOW && entry.2.is_none() {
-            entry.0 = 0;
-            entry.1 = now;
+        let entry = map.entry(ip.to_string()).or_insert(RateEntry {
+            failures: 0,
+            strikes: 0,
+            first_at: now,
+            blocked_until: None,
+        });
+        if now.duration_since(entry.first_at) > Self::WINDOW && entry.blocked_until.is_none() {
+            entry.failures = 0;
+            entry.first_at = now;
         }
-        entry.0 = entry.0.saturating_add(1);
-        if entry.0 >= Self::MAX_ATTEMPTS {
-            entry.2 = Some(now + Self::BLOCK_DURATION);
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= Self::MAX_ATTEMPTS {
+            entry.strikes = entry.strikes.saturating_add(1);
+            let dur = Self::block_duration_for_strike(entry.strikes);
+            entry.blocked_until = Some(now + dur);
+            entry.failures = 0;
+            if let Some(svc) = service {
+                eprintln!(
+                    "[SECURITY] IP_BLOCKED service={svc} ip={ip} duration_secs={} strike={}",
+                    dur.as_secs(),
+                    entry.strikes
+                );
+            }
         }
     }
 
@@ -95,6 +133,61 @@ impl AuthRateLimiter {
         if let Ok(mut map) = self.inner.lock() {
             map.remove(ip);
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct PendingTotpStore {
+    inner: Arc<Mutex<HashMap<String, (i64, Instant)>>>,
+}
+
+impl Default for PendingTotpStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PendingTotpStore {
+    const TTL: Duration = Duration::from_secs(300);
+
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn hash_key(token: &str) -> String {
+        let digest = Sha256::digest(token.as_bytes());
+        hex::encode(digest)
+    }
+
+    pub fn create(&self, user_id: i64) -> String {
+        let mut bytes = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let raw = format!("gn2fa_{}", hex::encode(bytes));
+        let key = Self::hash_key(&raw);
+        let now = Instant::now();
+        if let Ok(mut map) = self.inner.lock() {
+            map.retain(|_, (_, created)| now.duration_since(*created) <= Self::TTL);
+            map.insert(key, (user_id, now));
+        }
+        raw
+    }
+
+    pub fn peek_user_id(&self, token: &str) -> Option<i64> {
+        let key = Self::hash_key(token);
+        let now = Instant::now();
+        let mut map = self.inner.lock().ok()?;
+        map.retain(|_, (_, created)| now.duration_since(*created) <= Self::TTL);
+        map.get(&key).map(|(uid, _)| *uid)
+    }
+
+    pub fn consume(&self, token: &str) -> Option<i64> {
+        let key = Self::hash_key(token);
+        let now = Instant::now();
+        let mut map = self.inner.lock().ok()?;
+        map.retain(|_, (_, created)| now.duration_since(*created) <= Self::TTL);
+        map.remove(&key).map(|(uid, _)| uid)
     }
 }
 
@@ -188,17 +281,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rate_limiter_blocks_after_max_failures_and_resets_on_success() {
+    fn rate_limiter_escalates_and_resets_on_success() {
         let limiter = AuthRateLimiter::new();
         let ip = "198.51.100.42";
         assert!(limiter.check_allowed(ip).is_ok());
 
-        for _ in 0..8 {
-            limiter.record_failure(ip);
+        for _ in 0..6 {
+            limiter.record_failure_with_log(ip, "test", "bad_pass");
         }
-        assert!(limiter.check_allowed(ip).is_err());
+        let err1 = limiter.check_allowed(ip).unwrap_err();
+        assert!(err1 <= 60 && err1 >= 59);
+
+        assert_eq!(AuthRateLimiter::block_duration_for_strike(1).as_secs(), 60);
+        assert_eq!(AuthRateLimiter::block_duration_for_strike(2).as_secs(), 300);
+        assert_eq!(AuthRateLimiter::block_duration_for_strike(3).as_secs(), 1800);
+        assert_eq!(AuthRateLimiter::block_duration_for_strike(4).as_secs(), 86400);
 
         limiter.record_success(ip);
         assert!(limiter.check_allowed(ip).is_ok());
+    }
+
+    #[test]
+    fn pending_totp_store_peek_and_consume() {
+        let store = PendingTotpStore::new();
+        let tok = store.create(42);
+        assert_eq!(store.peek_user_id(&tok), Some(42));
+        assert_eq!(store.consume(&tok), Some(42));
+        assert_eq!(store.peek_user_id(&tok), None);
     }
 }

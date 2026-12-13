@@ -68,6 +68,7 @@ export interface AccessTokenInfo {
   token_prefix: string;
   created_at: string;
   last_used_at: string | null;
+  expires_at: string | null;
 }
 
 export interface SshKeyInfo {
@@ -75,4 +76,40 @@ export interface SshKeyInfo {
   title: string;
   fingerprint: string;
   created_at: string;
+}
+
+export interface LoginResponse {
+  user?: UserInfo;
+  requires_2fa?: boolean;
+  challenge?: string;
+}
+
+export interface SessionInfo {
+  session_id: string;
+  ip: string;
+  user_agent: string;
+  created_at: string;
+  is_current: boolean;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  username: string | null;
+  event: string;
+  ip: string;
+  detail: string;
+  created_at: string;
+}
+
+export interface SecurityStatusResponse {
+  totp_enabled: boolean;
+  recovery_codes_remaining: number;
+  sessions: SessionInfo[];
+  audit_logs: AuditLogEntry[];
+}
+
+export interface TotpSetupResponse {
+  secret: string;
+  otpauth_uri: string;
+  qr_data_uri: string;
 }

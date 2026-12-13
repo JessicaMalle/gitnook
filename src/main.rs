@@ -5,6 +5,7 @@ mod git_http;
 mod routes;
 mod security;
 mod ssh;
+mod totp;
 
 use axum::{
     extract::DefaultBodyLimit,
@@ -16,7 +17,7 @@ use config::Config;
 use db::Db;
 use git_http::GitHttpState;
 use routes::AppState;
-use security::AuthRateLimiter;
+use security::{AuthRateLimiter, PendingTotpStore};
 
 #[tokio::main]
 async fn main() {
@@ -33,21 +34,23 @@ async fn main() {
         }
     }
 
+    let limiter = AuthRateLimiter::new();
     let ssh_addr = cfg.ssh_addr.clone();
     let ssh_key_path = cfg.ssh_host_key_path();
     let ssh_db = db.clone();
     let ssh_repos_dir = cfg.repos_dir();
+    let ssh_limiter = limiter.clone();
     tokio::spawn(async move {
-        if let Err(e) = ssh::run_ssh_server(ssh_addr, ssh_key_path, ssh_db, ssh_repos_dir).await {
+        if let Err(e) = ssh::run_ssh_server(ssh_addr, ssh_key_path, ssh_db, ssh_repos_dir, ssh_limiter).await {
             eprintln!("Erreur serveur SSH: {e}");
         }
     });
 
-    let limiter = AuthRateLimiter::new();
     let app_state = AppState {
         config: cfg.clone(),
         db: db.clone(),
         limiter: limiter.clone(),
+        pending_totp: PendingTotpStore::new(),
     };
     let git_state = GitHttpState {
         db,
@@ -60,7 +63,20 @@ async fn main() {
         .route("/api/auth/me", get(routes::auth_me))
         .route("/api/auth/setup", post(routes::auth_setup))
         .route("/api/auth/login", post(routes::auth_login))
+        .route("/api/auth/verify-2fa", post(routes::auth_verify_2fa))
         .route("/api/auth/logout", post(routes::auth_logout))
+        .route("/api/security/status", get(routes::security_status))
+        .route("/api/security/2fa/setup", post(routes::security_2fa_setup))
+        .route("/api/security/2fa/enable", post(routes::security_2fa_enable))
+        .route("/api/security/2fa/disable", post(routes::security_2fa_disable))
+        .route(
+            "/api/security/sessions/{session_id}",
+            delete(routes::security_revoke_session),
+        )
+        .route(
+            "/api/security/sessions/revoke-all",
+            post(routes::security_revoke_other_sessions),
+        )
         .route("/api/repos", get(routes::list_repos).post(routes::create_repo))
         .route(
             "/api/repos/{owner}/{name}",
