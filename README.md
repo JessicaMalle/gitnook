@@ -4,6 +4,12 @@
 
 Forge Git auto-hébergée en un seul binaire Rust + SQLite + interface web embarquée + serveur SSH intégré.
 
+## Aperçu
+
+| Mode sombre (Tableau de bord) | Mode clair (Dépôt & README) |
+| :---: | :---: |
+| ![GitNook Dashboard Dark](docs/screenshots/dashboard-dark.png) | ![GitNook Repo Light](docs/screenshots/repo-light.png) |
+
 ## Client Desktop compagnon
 
 - **[GitNook Desktop](https://github.com/JessicaMalle/gitnook-desktop)** : client Git visuel pour macOS (Dock + barre de menus) avec commits IA par modèle léger, synchronisation multi-remotes et liaison en 1 clic à ton serveur GitNook.
