@@ -342,6 +342,19 @@ pub fn get_blob(bare_path: &Path, branch: &str, file_path: &str) -> Result<BlobR
     }
 }
 
+pub fn get_raw_blob(bare_path: &Path, branch: &str, file_path: &str) -> Result<Vec<u8>, String> {
+    if branch.starts_with('-') {
+        return Err("Branche invalide".to_string());
+    }
+    let clean = file_path.trim().trim_matches('/');
+    if clean.is_empty() || clean.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err("Chemin de fichier invalide".to_string());
+    }
+    let spec = format!("{branch}:{clean}");
+    let p_str = bare_path.to_string_lossy().to_string();
+    run_git_bytes(&["-C", &p_str, "show", &spec])
+}
+
 pub fn get_commits(bare_path: &Path, branch: &str, limit: usize) -> Result<Vec<CommitSummary>, String> {
     if branch.starts_with('-') {
         return Err("Branche invalide".to_string());
@@ -430,6 +443,11 @@ mod tests {
 
         let diff = get_commit_diff(&bare, &commits[0].hash).unwrap();
         assert!(diff.contains("+ # Hello GitNook") || diff.contains("+# Hello GitNook"));
+
+        let raw_readme = get_raw_blob(&bare, "main", "README.md").unwrap();
+        assert!(String::from_utf8_lossy(&raw_readme).contains("Hello GitNook"));
+        assert!(get_raw_blob(&bare, "-bad", "README.md").is_err());
+        assert!(get_raw_blob(&bare, "main", "../secret").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -37,6 +37,27 @@ interface RepoViewProps {
 
 type RepoTab = "code" | "history" | "settings";
 
+function resolveRepoRelPath(baseDir: string, rel: string): string {
+  const cleanRel = rel.split(/[?#]/)[0].trim();
+  const segments = cleanRel.startsWith("/")
+    ? cleanRel.split("/")
+    : [...(baseDir ? baseDir.split("/") : []), ...cleanRel.split("/")];
+  const out: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      out.pop();
+    } else {
+      out.push(seg);
+    }
+  }
+  return out.join("/");
+}
+
+function isImagePath(filePath: string): boolean {
+  return /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i.test(filePath);
+}
+
 export function RepoView({ owner, name, meta, onBack, onDeleted }: RepoViewProps) {
   const [repo, setRepo] = useState<RepoSummary | null>(null);
   const [tab, setTab] = useState<RepoTab>("code");
@@ -94,8 +115,28 @@ export function RepoView({ owner, name, meta, onBack, onDeleted }: RepoViewProps
   const readmeHtml = useMemo(() => {
     if (!tree?.readme_content) return "";
     const rawHtml = marked.parse(tree.readme_content, { async: false });
-    return DOMPurify.sanitize(typeof rawHtml === "string" ? rawHtml : "");
-  }, [tree?.readme_content]);
+    const sanitized = DOMPurify.sanitize(typeof rawHtml === "string" ? rawHtml : "");
+    const activeBranch = branch || tree.branch || repo?.default_branch || "main";
+    const baseDir = path.trim();
+
+    return sanitized.replace(
+      /<img\b([^>]*?\bsrc=)(["'])([^"']+)\2([^>]*)>/gi,
+      (full, pre: string, quote: string, src: string, post: string) => {
+        const trimmed = src.trim();
+        if (
+          !trimmed ||
+          /^(?:https?:|data:|blob:|\/api\/)/i.test(trimmed) ||
+          trimmed.startsWith("//")
+        ) {
+          return full;
+        }
+        const resolved = resolveRepoRelPath(baseDir, trimmed);
+        if (!resolved) return full;
+        const rawUrl = `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/raw?branch=${encodeURIComponent(activeBranch)}&path=${encodeURIComponent(resolved)}`;
+        return `<img${pre}${quote}${rawUrl}${quote}${post}>`;
+      },
+    );
+  }, [tree?.readme_content, tree?.branch, owner, name, branch, repo?.default_branch, path]);
 
   const cloneUrl = useMemo(() => {
     const origin = meta.public_url || window.location.origin;
@@ -313,9 +354,19 @@ export function RepoView({ owner, name, meta, onBack, onDeleted }: RepoViewProps
                 <span style={{ color: "var(--text-muted)" }}>{blob.size} octets</span>
               </div>
               {blob.is_binary ? (
-                <div className="card-pad" style={{ color: "var(--text-secondary)" }}>
-                  Fichier binaire ({blob.size} octets).
-                </div>
+                isImagePath(blob.path) ? (
+                  <div className="blob-image-wrap">
+                    <img
+                      src={`/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/raw?branch=${encodeURIComponent(blob.branch)}&path=${encodeURIComponent(blob.path)}`}
+                      alt={blob.path}
+                      className="blob-image-preview"
+                    />
+                  </div>
+                ) : (
+                  <div className="card-pad" style={{ color: "var(--text-secondary)" }}>
+                    Fichier binaire ({blob.size} octets).
+                  </div>
+                )
               ) : (
                 <div style={{ overflowX: "auto" }}>
                   <table className="code-table">

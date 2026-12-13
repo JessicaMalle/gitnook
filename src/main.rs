@@ -70,6 +70,7 @@ async fn main() {
         )
         .route("/api/repos/{owner}/{name}/tree", get(routes::repo_tree))
         .route("/api/repos/{owner}/{name}/blob", get(routes::repo_blob))
+        .route("/api/repos/{owner}/{name}/raw", get(routes::repo_raw))
         .route("/api/repos/{owner}/{name}/commits", get(routes::repo_commits))
         .route(
             "/api/repos/{owner}/{name}/commits/{hash}",

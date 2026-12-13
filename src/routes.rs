@@ -1,8 +1,8 @@
 use crate::config::Config;
 use crate::db::{Db, RepoRecord, User};
 use crate::git::{
-    clone_bare_repo, get_blob, get_commit_diff, get_commits, get_tree, init_bare_repo,
-    last_commit_meta, list_branches, repo_bare_path, resolve_branch,
+    clone_bare_repo, get_blob, get_commit_diff, get_commits, get_raw_blob, get_tree,
+    init_bare_repo, last_commit_meta, list_branches, repo_bare_path, resolve_branch,
 };
 use crate::security::AuthRateLimiter;
 use axum::{
@@ -401,6 +401,47 @@ pub async fn repo_blob(
         Ok(res) => Json(res).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
+}
+
+pub async fn repo_raw(
+    State(state): State<AppState>,
+    AxumPath((owner, name)): AxumPath<(String, String)>,
+    Query(q): Query<BlobQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let viewer = current_user(&state, &headers);
+    let Ok(Some(repo)) = state.db.get_repo(&owner, &name) else {
+        return err_json(StatusCode::NOT_FOUND, "Dépôt introuvable");
+    };
+    if !state.db.can_read_repo(&repo, viewer.as_ref()) {
+        return err_json(StatusCode::FORBIDDEN, "Accès refusé");
+    }
+    let bare = repo_bare_path(&state.config.repos_dir(), &repo.owner, &repo.name);
+    let branch = resolve_branch(&bare, Some(&q.branch), &repo.default_branch);
+    let bytes = match get_raw_blob(&bare, &branch, &q.path) {
+        Ok(b) => b,
+        Err(e) => return err_json(StatusCode::NOT_FOUND, e),
+    };
+
+    let guessed = mime_guess::from_path(&q.path).first_or_octet_stream();
+    let mime_str = guessed.essence_str();
+    let content_type = if mime_str == "text/html" || mime_str == "application/xhtml+xml" {
+        "text/plain; charset=utf-8"
+    } else {
+        guessed.as_ref()
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "private, max-age=60");
+
+    if mime_str == "image/svg+xml" {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
+
+    builder.body(axum::body::Body::from(bytes)).unwrap()
 }
 
 #[derive(Deserialize)]
