@@ -1,8 +1,10 @@
+# syntax=docker/dockerfile:1
+
 # Stage 1: Build React frontend
 FROM node:22-bookworm-slim AS web-builder
 WORKDIR /app/web
 COPY web/package*.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci
 COPY web/ ./
 RUN npm run build
 
@@ -12,12 +14,18 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
 COPY src/ ./src/
 COPY --from=web-builder /app/web/dist ./web/dist
-RUN cargo build --release
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    rm -f /app/target/release/gitnook /app/target/release/deps/gitnook-* && \
+    touch src/main.rs src/routes.rs && \
+    cargo build --release && \
+    cp /app/target/release/gitnook /usr/local/bin/gitnook
 
 # Stage 3: Tiny runtime image for Linux VPS
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=rust-builder /app/target/release/gitnook /usr/local/bin/gitnook
+COPY --from=rust-builder /usr/local/bin/gitnook /usr/local/bin/gitnook
 
 ENV GITNOOK_HTTP_ADDR=0.0.0.0:3000 \
     GITNOOK_SSH_ADDR=0.0.0.0:2222 \
