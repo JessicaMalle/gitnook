@@ -227,7 +227,7 @@ export function App() {
             <input
               type="password"
               className="input"
-              placeholder="Mot de passe (min. 6 caractères)"
+              placeholder="Mot de passe (min. 8 caractères)"
               value={authPass}
               onChange={(e) => setAuthPass(e.target.value)}
               required

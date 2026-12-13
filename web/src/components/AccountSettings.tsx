@@ -241,7 +241,7 @@ export function AccountSettings({ user, version, onBack }: AccountSettingsProps)
             <input
               type="password"
               className="input"
-              placeholder="Mot de passe"
+              placeholder="Mot de passe (min. 8 caractères)"
               value={newUserPass}
               onChange={(e) => setNewUserPass(e.target.value)}
             />

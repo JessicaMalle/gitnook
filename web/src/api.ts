@@ -14,6 +14,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     credentials: "include",
     headers: {
       "Content-Type": "application/json",
+      "X-Requested-With": "GitNook",
       ...(init?.headers ?? {}),
     },
     ...init,

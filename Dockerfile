@@ -24,8 +24,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Stage 3: Tiny runtime image for Linux VPS
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates gosu && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 1000 -m -s /usr/sbin/nologin gitnook
 COPY --from=rust-builder /usr/local/bin/gitnook /usr/local/bin/gitnook
+COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 ENV GITNOOK_HTTP_ADDR=0.0.0.0:3000 \
     GITNOOK_SSH_ADDR=0.0.0.0:2222 \
@@ -34,4 +37,5 @@ ENV GITNOOK_HTTP_ADDR=0.0.0.0:3000 \
 VOLUME ["/data"]
 EXPOSE 3000 2222
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["gitnook"]

@@ -3,10 +3,12 @@ mod db;
 mod git;
 mod git_http;
 mod routes;
+mod security;
 mod ssh;
 
 use axum::{
     extract::DefaultBodyLimit,
+    middleware,
     routing::{delete, get, post},
     Router,
 };
@@ -14,6 +16,7 @@ use config::Config;
 use db::Db;
 use git_http::GitHttpState;
 use routes::AppState;
+use security::AuthRateLimiter;
 
 #[tokio::main]
 async fn main() {
@@ -40,13 +43,16 @@ async fn main() {
         }
     });
 
+    let limiter = AuthRateLimiter::new();
     let app_state = AppState {
         config: cfg.clone(),
         db: db.clone(),
+        limiter: limiter.clone(),
     };
     let git_state = GitHttpState {
         db,
         repos_dir: cfg.repos_dir(),
+        limiter,
     };
 
     let api_router = Router::new()
@@ -80,6 +86,7 @@ async fn main() {
             "/api/admin/users",
             get(routes::admin_list_users).post(routes::admin_create_user),
         )
+        .layer(middleware::from_fn(security::csrf_api_middleware))
         .with_state(app_state);
 
     let git_router = Router::new()
@@ -91,7 +98,8 @@ async fn main() {
 
     let app = api_router
         .merge(git_router)
-        .fallback(routes::static_handler);
+        .fallback(routes::static_handler)
+        .layer(middleware::from_fn(security::security_headers_middleware));
 
     println!("GitNook prêt !");
     println!("  HTTP / Web UI : http://{}", cfg.http_addr);

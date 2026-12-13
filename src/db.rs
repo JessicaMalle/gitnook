@@ -63,6 +63,11 @@ impl Db {
             std::fs::create_dir_all(parent).map_err(|e| format!("Création dossier DB: {e}"))?;
         }
         let conn = Connection::open(path).map_err(|e| format!("Ouverture SQLite: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
             .map_err(|e| format!("PRAGMA SQLite: {e}"))?;
         let db = Self {
@@ -139,8 +144,8 @@ impl Db {
         if clean.len() < 2 || clean.len() > 32 || !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             return Err("Nom d'utilisateur invalide (2-32 caractères alphanumériques, '-' ou '_')".to_string());
         }
-        if password.len() < 6 {
-            return Err("Le mot de passe doit faire au moins 6 caractères".to_string());
+        if password.len() < 8 {
+            return Err("Le mot de passe doit faire au moins 8 caractères".to_string());
         }
         let hash = hash_password(password)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -213,6 +218,10 @@ impl Db {
         let raw = random_token("gns");
         let hash = sha256_hex(&raw);
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "DELETE FROM sessions WHERE created_at <= datetime('now', '-30 days')",
+            [],
+        );
         conn.execute(
             "INSERT INTO sessions (token_hash, user_id) VALUES (?1, ?2)",
             params![hash, user_id],
@@ -227,7 +236,7 @@ impl Db {
         conn.query_row(
             "SELECT u.id, u.username, u.is_admin, u.created_at
              FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = ?1",
+             WHERE s.token_hash = ?1 AND s.created_at > datetime('now', '-30 days')",
             params![hash],
             |r| {
                 Ok(User {
@@ -433,6 +442,10 @@ impl Db {
         let clean = name.trim().trim_end_matches(".git");
         if clean.is_empty()
             || clean.len() > 64
+            || clean == "."
+            || clean == ".."
+            || clean.contains("..")
+            || !clean.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
             || !clean
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
@@ -683,6 +696,12 @@ mod tests {
             .unwrap();
         assert!(db.can_read_repo(&repo, Some(&admin)));
         assert!(!db.can_read_repo(&repo, None));
+
+        assert!(db.create_user("bob", "short", false).is_err());
+        assert!(db.create_repo(admin.id, "..", "bad", true).is_err());
+        assert!(db.create_repo(admin.id, ".", "bad", true).is_err());
+        assert!(db.create_repo(admin.id, "-evil", "bad", true).is_err());
+        assert!(db.create_repo(admin.id, ".hidden", "bad", true).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

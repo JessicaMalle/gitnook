@@ -4,6 +4,7 @@ use crate::git::{
     clone_bare_repo, get_blob, get_commit_diff, get_commits, get_tree, init_bare_repo,
     last_commit_meta, list_branches, repo_bare_path, resolve_branch,
 };
+use crate::security::AuthRateLimiter;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -22,6 +23,7 @@ struct WebAssets;
 pub struct AppState {
     pub config: Config,
     pub db: Db,
+    pub limiter: AuthRateLimiter,
 }
 
 #[derive(Serialize)]
@@ -123,23 +125,56 @@ pub struct AuthPayload {
     pub password: String,
 }
 
-pub async fn auth_setup(State(state): State<AppState>, Json(body): Json<AuthPayload>) -> Response {
+fn is_https_request(headers: &HeaderMap, public_url: &str) -> bool {
+    if public_url.trim().to_ascii_lowercase().starts_with("https://") {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').next().map(str::trim).is_some_and(|p| p.eq_ignore_ascii_case("https")))
+}
+
+fn build_session_cookie(session: &str, max_age: u64, headers: &HeaderMap, public_url: &str) -> String {
+    let secure = if is_https_request(headers, public_url) {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!("gitnook_session={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
+}
+
+pub async fn auth_setup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AuthPayload>,
+) -> Response {
+    let ip = AuthRateLimiter::client_ip(&headers);
+    if state.limiter.check_allowed(&ip).is_err() {
+        return err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Trop de tentatives, réessaie dans une minute",
+        );
+    }
     if state.db.user_count().unwrap_or(1) > 0 {
+        state.limiter.record_failure(&ip);
         return err_json(StatusCode::FORBIDDEN, "GitNook est déjà initialisé");
     }
     let user = match state.db.create_user(&body.username, &body.password, true) {
         Ok(u) => u,
-        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+        Err(e) => {
+            state.limiter.record_failure(&ip);
+            return err_json(StatusCode::BAD_REQUEST, e);
+        }
     };
     let Ok(session) = state.db.create_session(user.id) else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Session impossible");
     };
+    state.limiter.record_success(&ip);
+    let cookie = build_session_cookie(&session, 2_592_000, &headers, &state.config.public_url);
     Response::builder()
         .status(StatusCode::OK)
-        .header(
-            header::SET_COOKIE,
-            format!("gitnook_session={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"),
-        )
+        .header(header::SET_COOKIE, cookie)
         .header(header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(
             serde_json::to_string(&json!({ "user": user })).unwrap(),
@@ -147,19 +182,30 @@ pub async fn auth_setup(State(state): State<AppState>, Json(body): Json<AuthPayl
         .unwrap()
 }
 
-pub async fn auth_login(State(state): State<AppState>, Json(body): Json<AuthPayload>) -> Response {
+pub async fn auth_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AuthPayload>,
+) -> Response {
+    let ip = AuthRateLimiter::client_ip(&headers);
+    if state.limiter.check_allowed(&ip).is_err() {
+        return err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Trop de tentatives, réessaie dans une minute",
+        );
+    }
     let Ok(Some(user)) = state.db.authenticate_password(&body.username, &body.password) else {
+        state.limiter.record_failure(&ip);
         return err_json(StatusCode::UNAUTHORIZED, "Identifiants invalides");
     };
     let Ok(session) = state.db.create_session(user.id) else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Session impossible");
     };
+    state.limiter.record_success(&ip);
+    let cookie = build_session_cookie(&session, 2_592_000, &headers, &state.config.public_url);
     Response::builder()
         .status(StatusCode::OK)
-        .header(
-            header::SET_COOKIE,
-            format!("gitnook_session={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"),
-        )
+        .header(header::SET_COOKIE, cookie)
         .header(header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(
             serde_json::to_string(&json!({ "user": user })).unwrap(),
@@ -171,15 +217,15 @@ pub async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> R
     if let Some(tok) = extract_session_cookie(&headers) {
         let _ = state.db.delete_session(&tok);
     }
-    Response::builder()
+    let cookie = build_session_cookie("", 0, &headers, &state.config.public_url);
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(
-            header::SET_COOKIE,
-            "gitnook_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
-        )
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from("{}"))
-        .unwrap()
+        .header(header::SET_COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json");
+    if is_https_request(&headers, &state.config.public_url) {
+        builder = builder.header("Clear-Site-Data", "\"cookies\"");
+    }
+    builder.body(axum::body::Body::from("{}")).unwrap()
 }
 
 pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap) -> Response {

@@ -243,7 +243,18 @@ impl russh::server::Handler for SshClientHandler {
 }
 
 pub fn load_or_generate_host_key(path: &Path) -> Result<KeyPair, String> {
+    let enforce_0600 = |p: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        let _ = p;
+    };
+
     if path.exists() {
+        enforce_0600(path);
         return russh_keys::load_secret_key(path, None)
             .map_err(|e| format!("Lecture clé hôte SSH impossible: {e}"));
     }
@@ -254,6 +265,7 @@ pub fn load_or_generate_host_key(path: &Path) -> Result<KeyPair, String> {
     let mut file = std::fs::File::create(path).map_err(|e| format!("Création clé SSH: {e}"))?;
     russh_keys::encode_pkcs8_pem(&key, &mut file)
         .map_err(|e| format!("Sauvegarde clé hôte SSH impossible: {e}"))?;
+    enforce_0600(path);
     Ok(key)
 }
 

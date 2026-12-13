@@ -1,5 +1,6 @@
 use crate::db::{Db, RepoRecord, User};
 use crate::git::repo_bare_path;
+use crate::security::AuthRateLimiter;
 use axum::{
     body::Body,
     extract::{Path as AxumPath, Query, State},
@@ -18,6 +19,7 @@ use tokio::process::Command;
 pub struct GitHttpState {
     pub db: Db,
     pub repos_dir: PathBuf,
+    pub limiter: AuthRateLimiter,
 }
 
 #[derive(Deserialize)]
@@ -70,7 +72,25 @@ fn authorize_git_access(
     write_needed: bool,
 ) -> Result<(RepoRecord, PathBuf), Response> {
     let repo_name = repo_raw.trim_end_matches(".git");
+    let has_auth = headers.contains_key(header::AUTHORIZATION);
+    let ip = AuthRateLimiter::client_ip(headers);
+    if has_auth && state.limiter.check_allowed(&ip).is_err() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "Trop de tentatives, réessaie dans une minute",
+        )
+            .into_response());
+    }
+
     let user = authenticate_http(&state.db, headers);
+    if has_auth {
+        if user.is_none() {
+            state.limiter.record_failure(&ip);
+        } else {
+            state.limiter.record_success(&ip);
+        }
+    }
+
     let repo = state
         .db
         .get_repo(owner, repo_name)

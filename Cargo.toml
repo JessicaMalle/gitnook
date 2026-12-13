@@ -1,6 +1,6 @@
 [package]
 name = "gitnook"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "GitNook — Not GitHub, just enough. Single-binary self-hosted Git forge."
 
