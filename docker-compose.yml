@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     ports:
       - "${GITNOOK_HTTP_BIND:-0.0.0.0:3000}:3000"
-      - "${GITNOOK_SSH_PORT:-2222}:2222"
+      - "${GITNOOK_SSH_PORT:-2222}:${GITNOOK_SSH_PORT:-2222}"
     volumes:
       - ./data:/data
     environment:
